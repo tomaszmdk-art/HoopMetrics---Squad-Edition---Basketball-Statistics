@@ -15,6 +15,7 @@ import {
   calculatePlayerStats,
   calculateTeamStats,
   formatSecondsToMMSS,
+  getEventPoints,
   getPlayerEventsInMatch,
 } from './statsCalculator';
 import { getClubProfile } from './db';
@@ -146,6 +147,445 @@ const ACTION_DESCRIPTIONS: Record<string, string> = {
   'SUB_IN': 'Wejście na parkiet',
   'SUB_OUT': 'Zejście na ławkę',
 };
+
+interface MatchChartPoint {
+  index: number;
+  quarter: number;
+  ourScore: number;
+  oppScore: number;
+  diff: number;
+}
+
+function computeNiceStep(range: number, targetTicks: number): number {
+  if (range <= 0) return 5;
+  const raw = range / Math.max(1, targetTicks);
+  const candidates = [1, 2, 5, 10, 15, 20, 25, 30, 40, 50, 100];
+  for (const c of candidates) {
+    if (c >= raw) return c;
+  }
+  return Math.ceil(raw / 50) * 50;
+}
+
+function buildMatchChartSeries(match: Match): {
+  points: MatchChartPoint[];
+  quarterStarts: Array<{ quarter: number; index: number }>;
+  maxOurLead: number;
+  maxOppLead: number;
+  leadChanges: number;
+} {
+  const points: MatchChartPoint[] = [
+    { index: 0, quarter: 1, ourScore: 0, oppScore: 0, diff: 0 },
+  ];
+  const quarterStarts: Array<{ quarter: number; index: number }> = [{ quarter: 1, index: 0 }];
+  let prevOur = 0;
+  let prevOpp = 0;
+  let lastQuarter = 1;
+  let maxOurLead = 0;
+  let maxOppLead = 0;
+  let prevLeader = 0;
+  let leadChanges = 0;
+
+  const events = match.events || [];
+  for (let i = 0; i < events.length; i++) {
+    const e = events[i];
+    const hasScores = typeof e.ourScoreAfter === 'number' && typeof e.oppScoreAfter === 'number';
+    let ourScore: number;
+    let oppScore: number;
+    if (hasScores) {
+      ourScore = e.ourScoreAfter;
+      oppScore = e.oppScoreAfter;
+    } else {
+      const { ourPts, oppPts } = getEventPoints(e);
+      ourScore = Math.max(0, prevOur + ourPts);
+      oppScore = Math.max(0, prevOpp + oppPts);
+    }
+    prevOur = ourScore;
+    prevOpp = oppScore;
+
+    const q = Math.max(1, e.quarter || 1);
+    if (q > lastQuarter) {
+      quarterStarts.push({ quarter: q, index: i + 1 });
+      lastQuarter = q;
+    }
+
+    const diff = ourScore - oppScore;
+    if (diff > maxOurLead) maxOurLead = diff;
+    if (-diff > maxOppLead) maxOppLead = -diff;
+
+    const leader = Math.sign(diff);
+    if (leader !== 0) {
+      if (prevLeader !== 0 && leader !== prevLeader) {
+        leadChanges++;
+      }
+      prevLeader = leader;
+    }
+
+    points.push({
+      index: i + 1,
+      quarter: q,
+      ourScore,
+      oppScore,
+      diff,
+    });
+  }
+
+  if (events.length === 0 && (match.ourScore > 0 || match.opponentScore > 0)) {
+    const diff = match.ourScore - match.opponentScore;
+    maxOurLead = Math.max(0, diff);
+    maxOppLead = Math.max(0, -diff);
+    points.push({
+      index: 1,
+      quarter: match.currentQuarter || 1,
+      ourScore: match.ourScore,
+      oppScore: match.opponentScore,
+      diff,
+    });
+  }
+
+  return { points, quarterStarts, maxOurLead, maxOppLead, leadChanges };
+}
+
+function drawMatchChartsSection(
+  doc: jsPDF,
+  fontName: string,
+  match: Match,
+  ourTeamLabel: string,
+  oppTeamLabel: string,
+  x: number,
+  y: number,
+  totalWidth: number,
+  height: number
+) {
+  const gap = 6;
+  const cardW = (totalWidth - gap) / 2;
+  const leftX = x;
+  const rightX = x + cardW + gap;
+
+  const series = buildMatchChartSeries(match);
+  const hasData = series.points.length > 1;
+  const totalActions = Math.max(1, series.points.length - 1);
+
+  const ourShort = (ourTeamLabel || 'Nasz zespół').slice(0, 14);
+  const oppShort = (oppTeamLabel || 'Rywal').slice(0, 14);
+
+  const padLeft = 10;
+  const padRight = 8;
+  const padTop = 12;
+  const padBottom = 8;
+  const plotW = cardW - padLeft - padRight;
+  const plotH = Math.max(18, height - padTop - padBottom);
+  const plotTop = y + padTop;
+  const plotBottom = plotTop + plotH;
+
+  const toX = (idx: number, cardStartX: number) =>
+    cardStartX + padLeft + (idx / totalActions) * plotW;
+
+  const drawCardShell = (cardStartX: number, title: string) => {
+    doc.setFillColor(248, 250, 252);
+    doc.setDrawColor(203, 213, 225);
+    doc.setLineWidth(0.25);
+    doc.roundedRect(cardStartX, y, cardW, height, 2, 2, 'FD');
+
+    doc.setFillColor(255, 255, 255);
+    doc.setDrawColor(226, 232, 240);
+    doc.setLineWidth(0.15);
+    doc.rect(cardStartX + padLeft, plotTop, plotW, plotH, 'FD');
+
+    doc.setFont(fontName, 'bold');
+    doc.setFontSize(7.4);
+    doc.setTextColor(15, 23, 42);
+    doc.text(title, cardStartX + 3.5, y + 5.2);
+  };
+
+  const drawQuarterDividers = (cardStartX: number) => {
+    doc.setFont(fontName, 'bold');
+    doc.setFontSize(5.4);
+    for (let qi = 0; qi < series.quarterStarts.length; qi++) {
+      const qs = series.quarterStarts[qi];
+      const qx = toX(qs.index, cardStartX);
+      if (qi > 0 && qs.index > 0 && qs.index < totalActions) {
+        doc.setDrawColor(203, 213, 225);
+        doc.setLineWidth(0.2);
+        doc.line(qx, plotTop, qx, plotBottom);
+      }
+      const nextIdx =
+        qi + 1 < series.quarterStarts.length ? series.quarterStarts[qi + 1].index : totalActions;
+      const midX = toX((qs.index + nextIdx) / 2, cardStartX);
+      const qLabel = qs.quarter > 4 ? 'OT' : `Q${qs.quarter}`;
+      doc.setTextColor(100, 116, 139);
+      doc.text(qLabel, midX, plotBottom + 3.4, { align: 'center' });
+    }
+
+    doc.setFont(fontName, 'normal');
+    doc.setFontSize(5.3);
+    doc.setTextColor(148, 163, 184);
+    doc.text('Start', cardStartX + padLeft, plotBottom + 6.4);
+    const eventCount = match.events?.length || 0;
+    doc.text(
+      eventCount > 0 ? `Akcja ${eventCount}` : 'Koniec',
+      cardStartX + padLeft + plotW,
+      plotBottom + 6.4,
+      { align: 'right' }
+    );
+  };
+
+  // =================================================================
+  // LEFT CHART: WYKRES WYNIKÓW MECZU AKCJA PO AKCJI
+  // =================================================================
+  drawCardShell(leftX, 'WYKRES WYNIKÓW MECZU (AKCJA PO AKCJI)');
+
+  // Legend on top right of left card
+  doc.setFont(fontName, 'bold');
+  doc.setFontSize(5.8);
+  const oppLegW = doc.getTextWidth(oppShort);
+  const oppLegTextX = leftX + cardW - 3.5;
+  const oppLegSwatchX = oppLegTextX - oppLegW - 5;
+  doc.setDrawColor(37, 99, 235);
+  doc.setLineWidth(0.8);
+  doc.line(oppLegSwatchX, y + 4.3, oppLegSwatchX + 3.5, y + 4.3);
+  doc.setTextColor(37, 99, 235);
+  doc.text(oppShort, oppLegTextX, y + 5.1, { align: 'right' });
+
+  const ourLegW = doc.getTextWidth(ourShort);
+  const ourLegTextX = oppLegSwatchX - 3;
+  const ourLegSwatchX = ourLegTextX - ourLegW - 5;
+  doc.setDrawColor(217, 119, 6);
+  doc.setLineWidth(0.9);
+  doc.line(ourLegSwatchX, y + 4.3, ourLegSwatchX + 3.5, y + 4.3);
+  doc.setTextColor(180, 83, 9);
+  doc.text(ourShort, ourLegTextX, y + 5.1, { align: 'right' });
+
+  if (!hasData) {
+    doc.setFont(fontName, 'normal');
+    doc.setFontSize(7.2);
+    doc.setTextColor(148, 163, 184);
+    doc.text(
+      'Brak zarejestrowanych akcji w protokole meczowym.',
+      leftX + padLeft + plotW / 2,
+      plotTop + plotH / 2,
+      { align: 'center' }
+    );
+  } else {
+    const rawMaxScore = Math.max(
+      ...series.points.map((p) => Math.max(p.ourScore, p.oppScore)),
+      match.ourScore || 0,
+      match.opponentScore || 0,
+      5
+    );
+    const yStep = computeNiceStep(rawMaxScore, 4);
+    const yMax = Math.max(yStep, Math.ceil(rawMaxScore / yStep) * yStep);
+    const toScoreY = (score: number) => plotBottom - (score / yMax) * plotH;
+
+    // Horizontal grid & Y labels
+    doc.setFont(fontName, 'normal');
+    doc.setFontSize(5.5);
+    for (let v = 0; v <= yMax; v += yStep) {
+      const gy = toScoreY(v);
+      doc.setDrawColor(v === 0 ? 148 : 226, v === 0 ? 163 : 232, v === 0 ? 184 : 240);
+      doc.setLineWidth(v === 0 ? 0.25 : 0.15);
+      doc.line(leftX + padLeft, gy, leftX + padLeft + plotW, gy);
+      doc.setTextColor(100, 116, 139);
+      doc.text(`${v}`, leftX + padLeft - 1.5, gy + 1.1, { align: 'right' });
+    }
+
+    drawQuarterDividers(leftX);
+
+    // Opponent line (blue)
+    doc.setDrawColor(37, 99, 235);
+    doc.setLineWidth(0.6);
+    for (let i = 1; i < series.points.length; i++) {
+      const p1 = series.points[i - 1];
+      const p2 = series.points[i];
+      doc.line(
+        toX(p1.index, leftX),
+        toScoreY(p1.oppScore),
+        toX(p2.index, leftX),
+        toScoreY(p2.oppScore)
+      );
+    }
+
+    // Our team line (amber)
+    doc.setDrawColor(217, 119, 6);
+    doc.setLineWidth(0.75);
+    for (let i = 1; i < series.points.length; i++) {
+      const p1 = series.points[i - 1];
+      const p2 = series.points[i];
+      doc.line(
+        toX(p1.index, leftX),
+        toScoreY(p1.ourScore),
+        toX(p2.index, leftX),
+        toScoreY(p2.ourScore)
+      );
+    }
+
+    // End dots & final score labels
+    const lastPt = series.points[series.points.length - 1];
+    const endX = toX(lastPt.index, leftX);
+    let ourEndY = toScoreY(lastPt.ourScore);
+    let oppEndY = toScoreY(lastPt.oppScore);
+
+    doc.setFillColor(37, 99, 235);
+    doc.circle(endX, oppEndY, 0.9, 'F');
+    doc.setFillColor(217, 119, 6);
+    doc.circle(endX, ourEndY, 0.9, 'F');
+
+    // Prevent label collision if scores are very close
+    if (Math.abs(ourEndY - oppEndY) < 3.5) {
+      if (ourEndY <= oppEndY) {
+        ourEndY = Math.max(plotTop + 2.5, ourEndY - 1.6);
+        oppEndY = Math.min(plotBottom - 1, oppEndY + 2.0);
+      } else {
+        oppEndY = Math.max(plotTop + 2.5, oppEndY - 1.6);
+        ourEndY = Math.min(plotBottom - 1, ourEndY + 2.0);
+      }
+    }
+
+    doc.setFont(fontName, 'bold');
+    doc.setFontSize(5.8);
+    doc.setTextColor(180, 83, 9);
+    doc.text(`${lastPt.ourScore}`, endX + 1.5, ourEndY + 1);
+    doc.setTextColor(37, 99, 235);
+    doc.text(`${lastPt.oppScore}`, endX + 1.5, oppEndY + 1);
+  }
+
+  // =================================================================
+  // RIGHT CHART: WYKRES PRZEWAGI W MECZU (+/-)
+  // =================================================================
+  drawCardShell(rightX, 'WYKRES PRZEWAGI W MECZU (+/-)');
+
+  // Summary metrics top-right of right card
+  doc.setFont(fontName, 'bold');
+  doc.setFontSize(5.3);
+  const ourMeta = ourShort.slice(0, 9);
+  const oppMeta = oppShort.slice(0, 9);
+  const diffMeta = `Max ${ourMeta}: +${series.maxOurLead}  |  ${oppMeta}: -${series.maxOppLead}  |  Zmiany: ${series.leadChanges}`;
+  doc.setTextColor(71, 85, 105);
+  doc.text(diffMeta, rightX + cardW - 3.5, y + 5.1, { align: 'right' });
+
+  if (!hasData) {
+    doc.setFont(fontName, 'normal');
+    doc.setFontSize(7.2);
+    doc.setTextColor(148, 163, 184);
+    doc.text(
+      'Brak zarejestrowanych akcji w protokole meczowym.',
+      rightX + padLeft + plotW / 2,
+      plotTop + plotH / 2,
+      { align: 'center' }
+    );
+  } else {
+    const absMaxDiff = Math.max(series.maxOurLead, series.maxOppLead, 2);
+    const diffStep = computeNiceStep(absMaxDiff, 3);
+    let diffMax = series.maxOurLead > 0 ? Math.ceil(series.maxOurLead / diffStep) * diffStep : 0;
+    let diffMin = series.maxOppLead > 0 ? -Math.ceil(series.maxOppLead / diffStep) * diffStep : 0;
+    if (diffMax === 0 && diffMin === 0) {
+      diffMax = 5;
+      diffMin = -5;
+    }
+    const diffSpan = Math.max(1, diffMax - diffMin);
+    const toDiffY = (diff: number) => plotTop + ((diffMax - diff) / diffSpan) * plotH;
+    const yZero = toDiffY(0);
+
+    // Horizontal grid & Y labels
+    doc.setFont(fontName, 'normal');
+    doc.setFontSize(5.5);
+    for (let v = diffMin; v <= diffMax; v += diffStep) {
+      const gy = toDiffY(v);
+      doc.setDrawColor(v === 0 ? 100 : 226, v === 0 ? 116 : 232, v === 0 ? 139 : 240);
+      doc.setLineWidth(v === 0 ? 0.3 : 0.15);
+      doc.line(rightX + padLeft, gy, rightX + padLeft + plotW, gy);
+      doc.setTextColor(v > 0 ? 5 : v < 0 ? 225 : 71, v > 0 ? 150 : v < 0 ? 29 : 85, v > 0 ? 105 : v < 0 ? 72 : 105);
+      doc.text(v > 0 ? `+${v}` : `${v}`, rightX + padLeft - 1.5, gy + 1.1, { align: 'right' });
+    }
+
+    drawQuarterDividers(rightX);
+
+    // Shaded positive (emerald) and negative (rose) area polygons relative to yZero
+    for (let i = 1; i < series.points.length; i++) {
+      const p1 = series.points[i - 1];
+      const p2 = series.points[i];
+      const x1 = toX(p1.index, rightX);
+      const x2 = toX(p2.index, rightX);
+      const y1 = toDiffY(p1.diff);
+      const y2 = toDiffY(p2.diff);
+
+      if (p1.diff >= 0 && p2.diff >= 0) {
+        if (p1.diff > 0 || p2.diff > 0) {
+          doc.setFillColor(209, 250, 229);
+          doc.triangle(x1, yZero, x1, y1, x2, y2, 'F');
+          doc.triangle(x1, yZero, x2, y2, x2, yZero, 'F');
+        }
+      } else if (p1.diff <= 0 && p2.diff <= 0) {
+        if (p1.diff < 0 || p2.diff < 0) {
+          doc.setFillColor(254, 226, 226);
+          doc.triangle(x1, yZero, x1, y1, x2, y2, 'F');
+          doc.triangle(x1, yZero, x2, y2, x2, yZero, 'F');
+        }
+      } else {
+        const t = Math.abs(p1.diff) / (Math.abs(p1.diff) + Math.abs(p2.diff));
+        const xCross = x1 + t * (x2 - x1);
+        if (p1.diff > 0) {
+          doc.setFillColor(209, 250, 229);
+          doc.triangle(x1, yZero, x1, y1, xCross, yZero, 'F');
+          doc.setFillColor(254, 226, 226);
+          doc.triangle(xCross, yZero, x2, y2, x2, yZero, 'F');
+        } else {
+          doc.setFillColor(254, 226, 226);
+          doc.triangle(x1, yZero, x1, y1, xCross, yZero, 'F');
+          doc.setFillColor(209, 250, 229);
+          doc.triangle(xCross, yZero, x2, y2, x2, yZero, 'F');
+        }
+      }
+    }
+
+    // Re-draw crisp zero baseline on top of fills
+    doc.setDrawColor(100, 116, 139);
+    doc.setLineWidth(0.32);
+    doc.line(rightX + padLeft, yZero, rightX + padLeft + plotW, yZero);
+
+    // Draw differential curve
+    doc.setLineWidth(0.7);
+    for (let i = 1; i < series.points.length; i++) {
+      const p1 = series.points[i - 1];
+      const p2 = series.points[i];
+      const x1 = toX(p1.index, rightX);
+      const x2 = toX(p2.index, rightX);
+      const y1 = toDiffY(p1.diff);
+      const y2 = toDiffY(p2.diff);
+
+      if (p1.diff >= 0 && p2.diff >= 0) {
+        doc.setDrawColor(5, 150, 105);
+        doc.line(x1, y1, x2, y2);
+      } else if (p1.diff <= 0 && p2.diff <= 0) {
+        doc.setDrawColor(225, 29, 72);
+        doc.line(x1, y1, x2, y2);
+      } else {
+        const t = Math.abs(p1.diff) / (Math.abs(p1.diff) + Math.abs(p2.diff));
+        const xCross = x1 + t * (x2 - x1);
+        doc.setDrawColor(p1.diff > 0 ? 5 : 225, p1.diff > 0 ? 150 : 29, p1.diff > 0 ? 105 : 72);
+        doc.line(x1, y1, xCross, yZero);
+        doc.setDrawColor(p2.diff > 0 ? 5 : 225, p2.diff > 0 ? 150 : 29, p2.diff > 0 ? 105 : 72);
+        doc.line(xCross, yZero, x2, y2);
+      }
+    }
+
+    // End dot & final lead badge
+    const lastPt = series.points[series.points.length - 1];
+    const endX = toX(lastPt.index, rightX);
+    const endY = toDiffY(lastPt.diff);
+    const endColor: [number, number, number] =
+      lastPt.diff > 0 ? [5, 150, 105] : lastPt.diff < 0 ? [225, 29, 72] : [71, 85, 105];
+    doc.setFillColor(endColor[0], endColor[1], endColor[2]);
+    doc.circle(endX, endY, 0.95, 'F');
+    doc.setFont(fontName, 'bold');
+    doc.setFontSize(5.8);
+    doc.setTextColor(endColor[0], endColor[1], endColor[2]);
+    doc.text(
+      lastPt.diff > 0 ? `+${lastPt.diff}` : `${lastPt.diff}`,
+      endX + 1.5,
+      Math.max(plotTop + 2.5, Math.min(plotBottom - 1, endY + 1))
+    );
+  }
+}
 
 // 1. Export Complete Match Report (Box Score + Leaders + Play-by-Play + Individual Player Pages with Photos)
 export async function exportMatchPdf(
@@ -322,6 +762,7 @@ export async function exportMatchPdf(
       teamTotals.eval,
     ];
 
+    const compactBoxTable = playerStatsList.length > 13;
     autoTable(doc, {
       startY: currentY + 3,
       head: [headers],
@@ -329,8 +770,8 @@ export async function exportMatchPdf(
       theme: 'grid',
       styles: {
         font: fontName,
-        fontSize: 6.9,
-        cellPadding: 1.1,
+        fontSize: compactBoxTable ? 6.5 : 6.9,
+        cellPadding: compactBoxTable ? 0.8 : 1.05,
         textColor: [15, 23, 42],
         lineColor: [203, 213, 225],
         lineWidth: 0.1,
@@ -342,7 +783,7 @@ export async function exportMatchPdf(
         fillColor: [15, 23, 42],
         textColor: [255, 255, 255],
         halign: 'center',
-        fontSize: 6.9,
+        fontSize: compactBoxTable ? 6.5 : 6.9,
       },
       columnStyles: {
         0: { halign: 'center', fontStyle: 'bold', cellWidth: 9 },
@@ -387,7 +828,49 @@ export async function exportMatchPdf(
 
     // @ts-expect-error autoTable adds lastAutoTable to doc
     const autoTableFinalY: number = doc.lastAutoTable.finalY || 120;
-    currentY = autoTableFinalY + 6;
+    currentY = autoTableFinalY + 4;
+
+    const leaderLabel = (s?: PlayerMatchStats) =>
+      s ? (allowPii ? s.playerName : `Zawodnik #${s.playerNumber}`) : '-';
+    const leadersText = `Punkty: ${topScorer ? `${leaderLabel(topScorer)} (${topScorer.pts} pkt)` : '-'}   |   Zbiórki: ${topReb ? `${leaderLabel(topReb)} (${topReb.totReb} zb)` : '-'}   |   Asysty: ${topAst ? `${leaderLabel(topAst)} (${topAst.ast} ast)` : '-'}   |   EVAL: ${topEval ? `${leaderLabel(topEval)} (${topEval.eval})` : '-'}   |   Czas gry: ${topMinutes ? `${leaderLabel(topMinutes)} (${formatSecondsToMMSS(topMinutes.secondsPlayed)})` : '-'}`;
+    doc.setFont(fontName, 'normal');
+    doc.setFontSize(7.6);
+    const splitLeaders = doc.splitTextToSize(leadersText, pageWidth - 69);
+
+    const safeBottomY = pageHeight - 10;
+    const leadersHeight = Math.max(5, splitLeaders.length * 3.8 + 1.5);
+    const recapHeight = match.aiCoachRecap ? 20 : 0;
+    const gapBelowCharts = 4;
+    const availWithBelow = safeBottomY - currentY - gapBelowCharts - leadersHeight - recapHeight;
+    const availChartsOnly = safeBottomY - currentY - 2;
+
+    if (availChartsOnly < 36) {
+      doc.addPage('landscape');
+      currentY = 14;
+    }
+
+    const chartH =
+      availWithBelow >= 36
+        ? Math.min(68, availWithBelow)
+        : Math.min(64, Math.max(38, safeBottomY - currentY - 2));
+
+    drawMatchChartsSection(
+      doc,
+      fontName,
+      match,
+      clubProfile.shortName || clubProfile.name || 'Nasz Zespół',
+      match.opponent || 'Przeciwnik',
+      14,
+      currentY,
+      pageWidth - 28,
+      chartH
+    );
+    currentY += chartH + gapBelowCharts;
+
+    if (currentY + leadersHeight > safeBottomY) {
+      doc.addPage('landscape');
+      currentY = 14;
+    }
 
     // Leaders Callout Strip
     doc.setFont(fontName, 'bold');
@@ -397,17 +880,17 @@ export async function exportMatchPdf(
 
     doc.setFont(fontName, 'normal');
     doc.setFontSize(7.6);
-    const leaderLabel = (s?: PlayerMatchStats) =>
-      s ? (allowPii ? s.playerName : `Zawodnik #${s.playerNumber}`) : '-';
-    const leadersText = `Punkty: ${topScorer ? `${leaderLabel(topScorer)} (${topScorer.pts} pkt)` : '-'}   |   Zbiórki: ${topReb ? `${leaderLabel(topReb)} (${topReb.totReb} zb)` : '-'}   |   Asysty: ${topAst ? `${leaderLabel(topAst)} (${topAst.ast} ast)` : '-'}   |   EVAL: ${topEval ? `${leaderLabel(topEval)} (${topEval.eval})` : '-'}   |   Czas gry: ${topMinutes ? `${leaderLabel(topMinutes)} (${formatSecondsToMMSS(topMinutes.secondsPlayed)})` : '-'}`;
-    const splitLeaders = doc.splitTextToSize(leadersText, pageWidth - 69);
     doc.text(splitLeaders, 55, currentY);
 
-    currentY += Math.max(5, splitLeaders.length * 4 + 1);
+    currentY += leadersHeight;
 
     // AI Coach Recap if available
     if (match.aiCoachRecap) {
-      currentY += 2;
+      if (currentY + 19 > safeBottomY) {
+        doc.addPage('landscape');
+        currentY = 14;
+      }
+      currentY += 1.5;
       doc.setFillColor(248, 250, 252);
       doc.setDrawColor(226, 232, 240);
       doc.roundedRect(14, currentY, pageWidth - 28, 18, 2, 2, 'FD');
