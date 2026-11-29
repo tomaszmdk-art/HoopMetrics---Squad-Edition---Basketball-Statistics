@@ -1,6 +1,12 @@
 import React, { useState, useMemo } from 'react';
-import { ClubProfile, Match, Player, TeamCategory, DEFAULT_SEASONS, getMatchSeason } from '../types/basketball';
-import { calculateSeasonAverages, formatSecondsToMMSS } from '../services/statsCalculator';
+import { ClubProfile, Match, Player, TeamCategory, DEFAULT_SEASONS, getMatchSeason, getPlayerSeason } from '../types/basketball';
+import {
+  calculateSeasonAverages,
+  countMatchesWithOrphanedStats,
+  didPlayerParticipateInMatch,
+  formatSecondsToMMSS,
+  resolveRosterForMatch,
+} from '../services/statsCalculator';
 import { exportSeasonStatsCsv, exportMatchBoxScoreCsv } from '../services/exportCsv';
 import { exportMatchPdf, exportSeasonStatsPdf } from '../services/exportPdf';
 import { BoxScoreTable } from './BoxScoreTable';
@@ -28,12 +34,20 @@ import {
   Shield,
   UserCheck,
   Loader2,
+  CheckCircle2,
 } from 'lucide-react';
 import { playClickSound, triggerHaptic } from '../services/tts';
 import { getPlayerFullName, hasAnyPersonalData } from '../services/playerDisplay';
 import { useLanguage } from '../i18n/LanguageContext';
 import { ResumeMatchConfirmModal } from './ResumeMatchConfirmModal';
 import { useBackHandler } from '../services/navigationHistory';
+
+export interface RebuildStatsResult {
+  targetMatchesCount: number;
+  repairedMatchesCount: number;
+  relinkedEventsCount: number;
+  repairedTimeCount: number;
+}
 
 interface MatchHistoryProps {
   matches: Match[];
@@ -43,6 +57,7 @@ interface MatchHistoryProps {
   clubProfile?: ClubProfile;
   onResumeMatch?: (match: Match) => void;
   onDeleteMatch?: (id: string) => Promise<void>;
+  onRebuildStats?: (targetSeason: string) => Promise<RebuildStatsResult>;
   readOnly?: boolean;
   onGoToLive?: () => void;
   onGoToRoster?: () => void;
@@ -56,6 +71,7 @@ export const MatchHistory: React.FC<MatchHistoryProps> = ({
   clubProfile,
   onResumeMatch,
   onDeleteMatch,
+  onRebuildStats,
   readOnly = false,
   onGoToLive,
   onGoToRoster,
@@ -78,30 +94,31 @@ export const MatchHistory: React.FC<MatchHistoryProps> = ({
   const [comparePlayer2Id, setComparePlayer2Id] = useState<string>('');
   const [includePersonalData, setIncludePersonalData] = useState<boolean>(false);
   const [isExportingSeasonPdf, setIsExportingSeasonPdf] = useState<boolean>(false);
+  const [isRebuildingStats, setIsRebuildingStats] = useState<boolean>(false);
+  const [rebuildFeedback, setRebuildFeedback] = useState<string | null>(null);
 
+  const defaultSeason = clubProfile?.season || '2026/2027';
   const teamMatches = matches;
   const teamPlayers = players;
   const hasPii = useMemo(() => hasAnyPersonalData(players), [players]);
 
   const getRosterForMatch = (match: Match): Player[] => {
-    const matched = players.filter(
-      (p) =>
-        match.rosterPlayerIds?.includes(p.id) ||
-        match.events?.some((e) => e.playerId === p.id)
-    );
-    return matched.length > 0 ? matched : players;
+    return resolveRosterForMatch(match, players, clubProfile?.season);
   };
 
-  // Extract all unique seasons present in matches + DEFAULT_SEASONS
+  // Extract all unique seasons present in matches + players + DEFAULT_SEASONS
   const availableSeasons = useMemo(() => {
     const seasonsSet = new Set<string>();
     teamMatches.forEach((m) => {
       seasonsSet.add(getMatchSeason(m, clubProfile?.season));
     });
+    teamPlayers.forEach((p) => {
+      if (p.season?.trim()) seasonsSet.add(p.season.trim());
+    });
     DEFAULT_SEASONS.forEach((s) => seasonsSet.add(s));
     if (clubProfile?.season) seasonsSet.add(clubProfile.season);
     return Array.from(seasonsSet).sort((a, b) => b.localeCompare(a));
-  }, [teamMatches, clubProfile?.season]);
+  }, [teamMatches, teamPlayers, clubProfile?.season]);
 
   // Filter matches by selected season
   const seasonFilteredMatches = useMemo(() => {
@@ -139,10 +156,66 @@ export const MatchHistory: React.FC<MatchHistoryProps> = ({
   const ppgConceded = finishedSeasonMatches.length > 0 ? (totalOppPts / finishedSeasonMatches.length).toFixed(1) : '0.0';
   const winRate = finishedSeasonMatches.length > 0 ? Math.round((seasonWins / finishedSeasonMatches.length) * 100) : 0;
 
+  // Scope roster to selected season (keeping players from same season or who participated in those matches)
+  const playersForSelectedSeason = useMemo(() => {
+    if (selectedSeason === 'all') return teamPlayers;
+    return teamPlayers.filter(
+      (p) =>
+        getPlayerSeason(p, defaultSeason) === selectedSeason ||
+        seasonFilteredMatches.some((m) => didPlayerParticipateInMatch(p, m, teamPlayers, defaultSeason))
+    );
+  }, [teamPlayers, selectedSeason, defaultSeason, seasonFilteredMatches]);
+
+  const playerSeasonMap = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const p of teamPlayers) {
+      map.set(p.id, getPlayerSeason(p, defaultSeason));
+    }
+    return map;
+  }, [teamPlayers, defaultSeason]);
+
+  const duplicateNumbersInView = useMemo(() => {
+    const counts = new Map<number, number>();
+    for (const p of playersForSelectedSeason) {
+      counts.set(Number(p.number), (counts.get(Number(p.number)) || 0) + 1);
+    }
+    return counts;
+  }, [playersForSelectedSeason]);
+
+  const orphanedMatchesCount = useMemo(
+    () => countMatchesWithOrphanedStats(seasonFilteredMatches, teamPlayers, defaultSeason),
+    [seasonFilteredMatches, teamPlayers, defaultSeason]
+  );
+
   // Calculate averages per chosen season or all seasons
   const seasonAverages = useMemo(() => {
-    return calculateSeasonAverages(teamPlayers, seasonFilteredMatches);
-  }, [teamPlayers, seasonFilteredMatches]);
+    return calculateSeasonAverages(playersForSelectedSeason, seasonFilteredMatches, defaultSeason);
+  }, [playersForSelectedSeason, seasonFilteredMatches, defaultSeason]);
+
+  const handleRebuildStats = async () => {
+    if (!onRebuildStats || isRebuildingStats) return;
+    playClickSound();
+    triggerHaptic(30);
+    setIsRebuildingStats(true);
+    setRebuildFeedback(null);
+    try {
+      const res = await onRebuildStats(selectedSeason);
+      if (res.repairedMatchesCount > 0) {
+        setRebuildFeedback(
+          `Przeliczono ${res.targetMatchesCount} meczów: naprawiono ${res.repairedMatchesCount} meczów, powiązano ${res.relinkedEventsCount} akcji i uzupełniono czas gry w ${res.repairedTimeCount} przypadkach.`
+        );
+      } else {
+        setRebuildFeedback(
+          `Przeliczono ${res.targetMatchesCount} meczów — wszystkie statystyki są już aktualne i spójne.`
+        );
+      }
+    } catch (err) {
+      console.error('Błąd przeliczania statystyk:', err);
+      setRebuildFeedback('Nie udało się przeliczyć statystyk. Spróbuj ponownie.');
+    } finally {
+      setIsRebuildingStats(false);
+    }
+  };
 
   // Season averages sorting state
   type SeasonSortKey =
@@ -316,6 +389,86 @@ export const MatchHistory: React.FC<MatchHistoryProps> = ({
         </div>
       </div>
 
+      {/* Global Season Filter Bar across Matches, Season Averages & Comparison */}
+      <div className="bg-slate-900 border border-slate-800 rounded-2xl p-3 sm:p-4 shadow-lg">
+        <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+          <div className="flex items-center gap-1.5 overflow-x-auto pb-1 scrollbar-none flex-wrap">
+            <span className="text-xs font-black uppercase tracking-wider text-slate-400 mr-1 flex items-center gap-1 shrink-0">
+              <Layers className="w-3.5 h-3.5 text-amber-400" />
+              Sezon:
+            </span>
+            <button
+              type="button"
+              onClick={() => {
+                playClickSound();
+                triggerHaptic(20);
+                setSelectedSeason('all');
+                setRebuildFeedback(null);
+              }}
+              className={`px-3 py-1.5 rounded-xl text-xs font-bold transition flex items-center gap-1.5 ${
+                selectedSeason === 'all'
+                  ? 'bg-amber-500 text-slate-950 font-black shadow-md'
+                  : 'bg-slate-950 text-slate-400 hover:text-white border border-slate-800 hover:border-slate-700'
+              }`}
+            >
+              <span>Wszystkie sezony</span>
+              <span className="text-[10px] px-1.5 py-0.2 rounded-full bg-black/20 font-mono">
+                {teamMatches.length}
+              </span>
+            </button>
+
+            {availableSeasons.map((s) => {
+              const count = teamMatches.filter((m) => getMatchSeason(m, clubProfile?.season) === s).length;
+              return (
+                <button
+                  key={s}
+                  type="button"
+                  onClick={() => {
+                    playClickSound();
+                    triggerHaptic(20);
+                    setSelectedSeason(s);
+                    setRebuildFeedback(null);
+                  }}
+                  className={`px-3 py-1.5 rounded-xl text-xs font-bold transition flex items-center gap-1.5 ${
+                    selectedSeason === s
+                      ? 'bg-amber-500 text-slate-950 font-black shadow-md'
+                      : 'bg-slate-950 text-slate-400 hover:text-white border border-slate-800 hover:border-slate-700'
+                  }`}
+                >
+                  <span>{s}</span>
+                  <span className="text-[10px] px-1.5 py-0.2 rounded-full bg-black/20 font-mono">
+                    {count}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+
+          {activeTab === 'matches' && (
+            <div className="flex items-center gap-2 shrink-0">
+              <span className="text-xs font-bold text-slate-400 flex items-center gap-1">
+                <ArrowUpDown className="w-3.5 h-3.5 text-amber-400" />
+                Sortuj:
+              </span>
+              <select
+                value={matchSortOption}
+                onChange={(e) => {
+                  playClickSound();
+                  setMatchSortOption(e.target.value as MatchSortOption);
+                }}
+                className="bg-slate-950 border border-slate-700 rounded-xl px-2.5 py-1.5 text-xs font-semibold text-white focus:outline-none focus:border-amber-500 cursor-pointer"
+              >
+                <option value="date-desc">📅 Najnowsze (Data ↓)</option>
+                <option value="date-asc">📅 Najstarsze (Data ↑)</option>
+                <option value="diff-desc">🔥 Różnica punktów (+/-)</option>
+                <option value="pts-desc">🎯 Punkty zdobyte (max)</option>
+                <option value="opp-asc">🔤 Przeciwnik (A–Z)</option>
+              </select>
+            </div>
+          )}
+        </div>
+      </div>
+
       {/* Report Privacy Mode Selector (Matches & Season Averages) */}
       {(activeTab === 'matches' || activeTab === 'averages') && (
         <div className="bg-slate-900 border border-slate-800 rounded-2xl p-3 sm:p-4 shadow-lg space-y-2">
@@ -392,86 +545,11 @@ export const MatchHistory: React.FC<MatchHistoryProps> = ({
       {/* TAB 1: LISTA MECZÓW */}
       {activeTab === 'matches' && (
         <div className="space-y-4">
-          {/* Season & Sorting Filter Bar */}
-          <div className="bg-slate-900 border border-slate-800 rounded-2xl p-3 sm:p-4 space-y-3 shadow-lg">
-            <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
-              {/* Seasons Selector Pills */}
-              <div className="flex items-center gap-1.5 overflow-x-auto pb-1 scrollbar-none flex-wrap">
-                <span className="text-xs font-black uppercase tracking-wider text-slate-400 mr-1 flex items-center gap-1 shrink-0">
-                  <Layers className="w-3.5 h-3.5 text-amber-400" />
-                  Sezon:
-                </span>
-                <button
-                  type="button"
-                  onClick={() => {
-                    playClickSound();
-                    triggerHaptic(20);
-                    setSelectedSeason('all');
-                  }}
-                  className={`px-3 py-1.5 rounded-xl text-xs font-bold transition flex items-center gap-1.5 ${
-                    selectedSeason === 'all'
-                      ? 'bg-amber-500 text-slate-950 font-black shadow-md'
-                      : 'bg-slate-950 text-slate-400 hover:text-white border border-slate-800 hover:border-slate-700'
-                  }`}
-                >
-                  <span>Wszystkie sezony</span>
-                  <span className="text-[10px] px-1.5 py-0.2 rounded-full bg-black/20 font-mono">
-                    {teamMatches.length}
-                  </span>
-                </button>
-
-                {availableSeasons.map((s) => {
-                  const count = teamMatches.filter((m) => getMatchSeason(m, clubProfile?.season) === s).length;
-                  return (
-                    <button
-                      key={s}
-                      type="button"
-                      onClick={() => {
-                        playClickSound();
-                        triggerHaptic(20);
-                        setSelectedSeason(s);
-                      }}
-                      className={`px-3 py-1.5 rounded-xl text-xs font-bold transition flex items-center gap-1.5 ${
-                        selectedSeason === s
-                          ? 'bg-amber-500 text-slate-950 font-black shadow-md'
-                          : 'bg-slate-950 text-slate-400 hover:text-white border border-slate-800 hover:border-slate-700'
-                      }`}
-                    >
-                      <span>{s}</span>
-                      <span className="text-[10px] px-1.5 py-0.2 rounded-full bg-black/20 font-mono">
-                        {count}
-                      </span>
-                    </button>
-                  );
-                })}
-              </div>
-
-              {/* Sorting Dropdown */}
-              <div className="flex items-center gap-2 shrink-0">
-                <span className="text-xs font-bold text-slate-400 flex items-center gap-1">
-                  <ArrowUpDown className="w-3.5 h-3.5 text-amber-400" />
-                  Sortuj:
-                </span>
-                <select
-                  value={matchSortOption}
-                  onChange={(e) => {
-                    playClickSound();
-                    setMatchSortOption(e.target.value as MatchSortOption);
-                  }}
-                  className="bg-slate-950 border border-slate-700 rounded-xl px-2.5 py-1.5 text-xs font-semibold text-white focus:outline-none focus:border-amber-500 cursor-pointer"
-                >
-                  <option value="date-desc">📅 Najnowsze (Data ↓)</option>
-                  <option value="date-asc">📅 Najstarsze (Data ↑)</option>
-                  <option value="diff-desc">🔥 Różnica punktów (+/-)</option>
-                  <option value="pts-desc">🎯 Punkty zdobyte (max)</option>
-                  <option value="opp-asc">🔤 Przeciwnik (A–Z)</option>
-                </select>
-              </div>
-            </div>
+          {seasonFilteredMatches.length > 0 && (
+          <div className="bg-slate-900 border border-slate-800 rounded-2xl p-3 sm:p-4 shadow-lg">
 
             {/* Season Summary Statistics Card */}
-            {seasonFilteredMatches.length > 0 && (
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-2 border-t border-slate-800/80">
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
                 <div className="bg-slate-950/70 p-2.5 rounded-xl border border-slate-800/60">
                   <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
                     Rozegrane mecze
@@ -523,8 +601,8 @@ export const MatchHistory: React.FC<MatchHistoryProps> = ({
                   </div>
                 </div>
               </div>
-            )}
           </div>
+          )}
 
           {sortedMatches.length === 0 ? (
             <div className="py-10 px-4 text-center bg-slate-900/60 rounded-3xl border border-slate-800 space-y-4">
@@ -733,6 +811,23 @@ export const MatchHistory: React.FC<MatchHistoryProps> = ({
               </span>
             </div>
             <div className="flex items-center gap-2 flex-wrap">
+              {onRebuildStats && seasonFilteredMatches.length > 0 && (
+                <button
+                  type="button"
+                  disabled={isRebuildingStats}
+                  onClick={handleRebuildStats}
+                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 disabled:opacity-50 text-emerald-300 border border-emerald-500/40 text-xs font-bold transition active:scale-95 shadow-sm"
+                  title="Przelicza i trwale naprawia powiązania akcji oraz czasu gry z zapisanych meczów wybranego sezonu"
+                >
+                  {isRebuildingStats ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <RefreshCw className="w-3.5 h-3.5" />
+                  )}
+                  <span>Wygeneruj statystyki na nowo</span>
+                </button>
+              )}
+
               <button
                 type="button"
                 disabled={isExportingSeasonPdf || sortedSeasonAverages.length === 0}
@@ -781,6 +876,43 @@ export const MatchHistory: React.FC<MatchHistoryProps> = ({
               </button>
             </div>
           </div>
+
+          {orphanedMatchesCount > 0 && onRebuildStats && (
+            <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 flex items-center justify-between gap-3 flex-wrap">
+              <div className="flex items-center gap-2 text-xs text-amber-200">
+                <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
+                <span>
+                  Wykryto <strong>{orphanedMatchesCount}</strong>{' '}
+                  {orphanedMatchesCount === 1 ? 'mecz' : 'mecze/ów'} ze starszymi identyfikatorami zawodników (np. sprzed importu składu z ŁZKosz). Możesz trwale przypisać ich akcje i minuty do obecnej kadry.
+                </span>
+              </div>
+              <button
+                type="button"
+                disabled={isRebuildingStats}
+                onClick={handleRebuildStats}
+                className="px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-slate-950 text-xs font-black transition active:scale-95 shrink-0"
+              >
+                Napraw powiązania teraz
+              </button>
+            </div>
+          )}
+
+          {rebuildFeedback && (
+            <div className="p-3 rounded-xl bg-emerald-500/10 border border-emerald-500/30 flex items-center justify-between gap-2 text-xs text-emerald-200">
+              <div className="flex items-center gap-2">
+                <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                <span>{rebuildFeedback}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setRebuildFeedback(null)}
+                className="text-emerald-300 hover:text-white p-0.5"
+                title="Zamknij komunikat"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+          )}
 
           {/* Quick Sort Bar for Season Averages */}
           <div className="flex items-center justify-between gap-2 bg-slate-950/90 p-2.5 rounded-xl border border-slate-800 flex-wrap">
@@ -992,10 +1124,20 @@ export const MatchHistory: React.FC<MatchHistoryProps> = ({
               <tbody className="divide-y divide-slate-800/60 font-mono">
                 {sortedSeasonAverages.map((p) => {
                   const avgSec = p.gamesPlayed > 0 ? Math.round(p.totalSecondsPlayed / p.gamesPlayed) : 0;
+                  const showSeasonTag =
+                    (duplicateNumbersInView.get(Number(p.playerNumber)) || 0) > 1 ||
+                    (selectedSeason === 'all' && availableSeasons.length > 1 && playerSeasonMap.has(p.playerId));
                   return (
                   <tr key={p.playerId} className="hover:bg-slate-900/60 transition">
                     <td className="py-2.5 px-3 font-bold text-amber-400">#{p.playerNumber}</td>
-                    <td className="py-2.5 px-3 font-sans font-semibold text-slate-200">{p.playerName}</td>
+                    <td className="py-2.5 px-3 font-sans font-semibold text-slate-200">
+                      <span>{p.playerName}</span>
+                      {showSeasonTag && playerSeasonMap.get(p.playerId) && (
+                        <span className="ml-1.5 text-[10px] px-1.5 py-0.2 rounded bg-slate-800 text-amber-300 border border-slate-700 font-mono">
+                          {playerSeasonMap.get(p.playerId)}
+                        </span>
+                      )}
+                    </td>
                     <td className="py-2.5 px-2 text-center text-slate-300">{p.gamesPlayed}</td>
                     <td className="py-2.5 px-2 text-center font-bold text-sky-300">{formatSecondsToMMSS(avgSec)}</td>
                     <td className="py-2.5 px-2 text-center text-slate-400">{formatSecondsToMMSS(p.totalSecondsPlayed)}</td>
@@ -1026,7 +1168,7 @@ export const MatchHistory: React.FC<MatchHistoryProps> = ({
           <div className="text-center max-w-md mx-auto mb-4">
             <h3 className="text-base font-bold text-white">Porównanie Zawodników Head-to-Head</h3>
             <p className="text-xs text-slate-400 mt-1">
-              Wybierz dwóch graczy z kadry drużyny, aby porównać ich średnie statystyki na mecz.
+              Wybierz dwóch graczy z kadry drużyny ({selectedSeason === 'all' ? 'Wszystkie sezony' : `Sezon ${selectedSeason}`}), aby porównać ich średnie statystyki na mecz.
             </p>
           </div>
 
@@ -1040,11 +1182,17 @@ export const MatchHistory: React.FC<MatchHistoryProps> = ({
                 className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs font-semibold text-white focus:outline-none focus:border-amber-500"
               >
                 <option value="">-- Wybierz zawodnika 1 --</option>
-                {teamPlayers.map((p) => (
-                  <option key={p.id} value={p.id}>
-                    #{p.number} {getPlayerFullName(p)}
-                  </option>
-                ))}
+                {playersForSelectedSeason.map((p) => {
+                  const showSeason =
+                    (duplicateNumbersInView.get(Number(p.number)) || 0) > 1 ||
+                    selectedSeason === 'all';
+                  return (
+                    <option key={p.id} value={p.id}>
+                      #{p.number} {getPlayerFullName(p)}
+                      {showSeason ? ` (${getPlayerSeason(p, defaultSeason)})` : ''}
+                    </option>
+                  );
+                })}
               </select>
             </div>
 
@@ -1056,11 +1204,17 @@ export const MatchHistory: React.FC<MatchHistoryProps> = ({
                 className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs font-semibold text-white focus:outline-none focus:border-sky-500"
               >
                 <option value="">-- Wybierz zawodnika 2 --</option>
-                {teamPlayers.map((p) => (
-                  <option key={p.id} value={p.id}>
-                    #{p.number} {getPlayerFullName(p)}
-                  </option>
-                ))}
+                {playersForSelectedSeason.map((p) => {
+                  const showSeason =
+                    (duplicateNumbersInView.get(Number(p.number)) || 0) > 1 ||
+                    selectedSeason === 'all';
+                  return (
+                    <option key={p.id} value={p.id}>
+                      #{p.number} {getPlayerFullName(p)}
+                      {showSeason ? ` (${getPlayerSeason(p, defaultSeason)})` : ''}
+                    </option>
+                  );
+                })}
               </select>
             </div>
           </div>
@@ -1071,12 +1225,26 @@ export const MatchHistory: React.FC<MatchHistoryProps> = ({
               <div className="grid grid-cols-3 items-center text-center pb-3 border-b border-slate-800">
                 <div className="text-amber-400 font-bold text-sm">
                   #{player1Stats.playerNumber} {player1Stats.playerName}
+                  {((duplicateNumbersInView.get(Number(player1Stats.playerNumber)) || 0) > 1 ||
+                    selectedSeason === 'all') &&
+                    playerSeasonMap.get(player1Stats.playerId) && (
+                      <div className="text-[10px] font-mono text-amber-300/80 mt-0.5">
+                        {playerSeasonMap.get(player1Stats.playerId)}
+                      </div>
+                    )}
                 </div>
                 <div className="text-[10px] font-mono uppercase text-slate-500 font-bold">
                   PORÓWNANIE
                 </div>
                 <div className="text-sky-400 font-bold text-sm">
                   #{player2Stats.playerNumber} {player2Stats.playerName}
+                  {((duplicateNumbersInView.get(Number(player2Stats.playerNumber)) || 0) > 1 ||
+                    selectedSeason === 'all') &&
+                    playerSeasonMap.get(player2Stats.playerId) && (
+                      <div className="text-[10px] font-mono text-sky-300/80 mt-0.5">
+                        {playerSeasonMap.get(player2Stats.playerId)}
+                      </div>
+                    )}
                 </div>
               </div>
 
@@ -1203,7 +1371,7 @@ export const MatchHistory: React.FC<MatchHistoryProps> = ({
           isOpen={true}
           onClose={() => setViewingPlayByPlay(null)}
           match={viewingPlayByPlay}
-          rosterPlayers={players}
+          rosterPlayers={getRosterForMatch(viewingPlayByPlay)}
           onDeleteEvent={readOnly ? undefined : () => {}}
           defaultIncludePersonalData={includePersonalData}
           onChangeIncludePersonalData={setIncludePersonalData}

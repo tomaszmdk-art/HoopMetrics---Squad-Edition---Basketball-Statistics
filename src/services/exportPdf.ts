@@ -8,8 +8,15 @@ import {
   Player,
   PlayerCareerAverages,
   PlayerMatchStats,
+  getMatchSeason,
 } from '../types/basketball';
-import { calculatePlayerQuarterSeconds, calculatePlayerStats, calculateTeamStats, formatSecondsToMMSS } from './statsCalculator';
+import {
+  calculatePlayerQuarterSeconds,
+  calculatePlayerStats,
+  calculateTeamStats,
+  formatSecondsToMMSS,
+  getPlayerEventsInMatch,
+} from './statsCalculator';
 import { getClubProfile } from './db';
 import {
   getPlayerFullName,
@@ -160,10 +167,11 @@ export async function exportMatchPdf(
 
   const clubProfile = await getClubProfile();
   const clubName = (clubProfile.name || 'Mój Klub Koszykarski').toUpperCase();
-  const season = clubProfile.season || '2026/2027';
+  const matchSeason = getMatchSeason(match, clubProfile.season);
+  const season = matchSeason;
 
   const playerStatsList: PlayerMatchStats[] = rosterPlayers
-    .map((p) => calculatePlayerStats(p, match.events, match))
+    .map((p) => calculatePlayerStats(p, match.events, match, rosterPlayers, matchSeason))
     .sort((a, b) => b.eval - a.eval); // Default sorted by EVAL descending
 
   const teamTotals = calculateTeamStats(playerStatsList);
@@ -476,7 +484,7 @@ export async function exportMatchPdf(
         e.team === 'opp' || e.type.startsWith('OPP')
           ? match.opponent || 'Przeciwnik'
           : e.playerId || e.playerNumber !== undefined
-          ? resolveEventPlayerLabel(e, rosterPlayers, allowPii)
+          ? resolveEventPlayerLabel(e, rosterPlayers, allowPii, matchSeason)
           : clubProfile.name;
 
       return [
@@ -530,10 +538,8 @@ export async function exportMatchPdf(
 
     for (const player of sortedPlayersForPages) {
       doc.addPage('a4', 'landscape');
-      const pStats = calculatePlayerStats(player, match.events, match);
-      const pEvents = match.events.filter(
-        (e) => e.playerId === player.id || e.subOutPlayerId === player.id
-      );
+      const pStats = calculatePlayerStats(player, match.events, match, rosterPlayers, matchSeason);
+      const pEvents = getPlayerEventsInMatch(player, match, rosterPlayers, matchSeason);
 
       // Top Navy Header Bar
       doc.setFillColor(10, 25, 47);
@@ -696,7 +702,7 @@ export async function exportMatchPdf(
       // -------------------------------------------------------------
       // RIGHT COLUMN: Performance & Stats (x: 89, y: 25, w: 194)
       // -------------------------------------------------------------
-      const qSeconds = calculatePlayerQuarterSeconds(player.id, match.events, match);
+      const qSeconds = calculatePlayerQuarterSeconds(player.id, match.events, match, rosterPlayers, matchSeason);
       const activeQCount = [1, 2, 3, 4, 5].filter((q) => (qSeconds[q] || 0) > 0).length;
 
       // 1. Big Hero KPI Tiles (6 tiles in a row)
@@ -842,10 +848,14 @@ export async function exportMatchPdf(
         let actionLabel = ACTION_DESCRIPTIONS[ev.type] || ev.type.replace('_', ' ');
         if (ev.type === 'SUBSTITUTION') {
           const { inLabel, outLabel } = resolveSubstitutionLabels(ev, rosterPlayers, allowPii);
-          actionLabel =
-            ev.playerId === player.id
-              ? `Zmiana: wejście na parkiet (za: ${outLabel || '-'})`
-              : `Zmiana: zejście na ławkę (wszedł: ${inLabel || '-'})`;
+          const isEntering =
+            ev.playerId === player.id ||
+            (ev.subOutPlayerId !== player.id &&
+              ev.playerNumber === player.number &&
+              ev.subOutPlayerNumber !== player.number);
+          actionLabel = isEntering
+            ? `Zmiana: wejście na parkiet (za: ${outLabel || '-'})`
+            : `Zmiana: zejście na ławkę (wszedł: ${inLabel || '-'})`;
         }
         return [
           idx + 1,

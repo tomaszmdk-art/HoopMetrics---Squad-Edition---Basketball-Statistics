@@ -158,6 +158,7 @@ export function buildImportPreviewFromLzkosz(
   currentClub: ClubProfile
 ): ImportPreviewResult {
   const safeLogo = isSafeDisplayImageSrc(data.clubProfile.badgeLogoUrl);
+  const targetSeason = data.clubProfile.season || currentClub.season || '2026/2027';
   const clubProfile: ClubProfile = {
     ...currentClub,
     name: data.clubProfile.name || currentClub.name,
@@ -166,7 +167,7 @@ export function buildImportPreviewFromLzkosz(
     headCoach: data.clubProfile.headCoach || '',
     assistantCoach: data.clubProfile.assistantCoach || '',
     leagueName: data.clubProfile.leagueName || currentClub.leagueName || 'Rozgrywki ŁZKosz',
-    season: data.clubProfile.season || currentClub.season || '2026/2027',
+    season: targetSeason,
     badgeLogoUrl: safeLogo || currentClub.badgeLogoUrl,
     categories: ['TEAM'],
   };
@@ -174,6 +175,7 @@ export function buildImportPreviewFromLzkosz(
   const players: Player[] = data.players.map((p) => ({
     id: p.id,
     teamCategory: 'TEAM',
+    season: targetSeason,
     firstName: p.firstName || '',
     lastName: p.lastName || '',
     number: Number.isFinite(p.number) ? p.number : 0,

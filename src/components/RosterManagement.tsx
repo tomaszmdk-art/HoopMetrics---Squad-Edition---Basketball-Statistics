@@ -1,5 +1,14 @@
-import React, { useState } from 'react';
-import { ClubProfile, Match, Player, TeamCategory } from '../types/basketball';
+import React, { useMemo, useState } from 'react';
+import {
+  ClubProfile,
+  DEFAULT_SEASONS,
+  Match,
+  Player,
+  PlayerCareerAverages,
+  TeamCategory,
+  getMatchSeason,
+  getPlayerSeason,
+} from '../types/basketball';
 import { calculateSeasonAverages } from '../services/statsCalculator';
 import { parsePlayerText } from '../services/db';
 import { PlayerProfileModal } from './PlayerProfileModal';
@@ -22,6 +31,8 @@ import {
   Table2,
   FileText,
   Check,
+  Layers,
+  Copy,
 } from 'lucide-react';
 import { playClickSound, triggerHaptic } from '../services/tts';
 import { compressFileToDataUrl, processPastedImage } from '../services/imageUtils';
@@ -75,6 +86,8 @@ export const RosterManagement: React.FC<RosterManagementProps> = ({
   onOpenTeamImport,
 }) => {
   const { t } = useLanguage();
+  const defaultSeason = clubProfile?.season || '2026/2027';
+  const [selectedSeason, setSelectedSeason] = useState<string>(() => clubProfile?.season || '2026/2027');
   const [search, setSearch] = useState('');
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [editingPlayer, setEditingPlayer] = useState<Player | null>(null);
@@ -85,6 +98,7 @@ export const RosterManagement: React.FC<RosterManagementProps> = ({
   const [lastName, setLastName] = useState('');
   const [number, setNumber] = useState('');
   const [position, setPosition] = useState<string>('PG');
+  const [formSeason, setFormSeason] = useState<string>(defaultSeason);
   const [notes, setNotes] = useState('');
   const [photo, setPhoto] = useState<string>('');
   const [formError, setFormError] = useState<string | null>(null);
@@ -92,12 +106,41 @@ export const RosterManagement: React.FC<RosterManagementProps> = ({
   // Full-team quick entry modal state
   const [isBulkModalOpen, setIsBulkModalOpen] = useState(false);
   const [bulkTab, setBulkTab] = useState<'table' | 'text'>('table');
+  const [bulkSeason, setBulkSeason] = useState<string>(defaultSeason);
   const [bulkRows, setBulkRows] = useState<BulkRowDraft[]>([]);
   const [bulkText, setBulkText] = useState('');
   const [bulkError, setBulkError] = useState<string | null>(null);
   const [isBulkSaving, setIsBulkSaving] = useState(false);
 
-  const filteredPlayers = players
+  // Copy roster from another season modal
+  const [isCopySeasonOpen, setIsCopySeasonOpen] = useState(false);
+  const [copySourceSeason, setCopySourceSeason] = useState<string>('');
+  const [isCopyingSeason, setIsCopyingSeason] = useState(false);
+  const [copyBannerMsg, setCopyBannerMsg] = useState<string | null>(null);
+
+  const availableSeasons = useMemo(() => {
+    const s = new Set<string>(DEFAULT_SEASONS);
+    if (clubProfile?.season) s.add(clubProfile.season);
+    players.forEach((p) => s.add(getPlayerSeason(p, defaultSeason)));
+    matches.forEach((m) => s.add(getMatchSeason(m, defaultSeason)));
+    return Array.from(s).sort((a, b) => b.localeCompare(a));
+  }, [clubProfile?.season, players, matches, defaultSeason]);
+
+  const numberCountsAcrossSeasons = useMemo(() => {
+    const counts = new Map<number, number>();
+    players.forEach((p) => {
+      const n = Number(p.number);
+      counts.set(n, (counts.get(n) || 0) + 1);
+    });
+    return counts;
+  }, [players]);
+
+  const seasonPlayers = useMemo(() => {
+    if (selectedSeason === 'all') return players;
+    return players.filter((p) => getPlayerSeason(p, defaultSeason) === selectedSeason);
+  }, [players, selectedSeason, defaultSeason]);
+
+  const filteredPlayers = seasonPlayers
     .filter((p) => {
       if (!search.trim()) return true;
       const q = search.toLowerCase();
@@ -105,10 +148,83 @@ export const RosterManagement: React.FC<RosterManagementProps> = ({
         getPlayerFullName(p).toLowerCase().includes(q) ||
         p.firstName.toLowerCase().includes(q) ||
         p.lastName.toLowerCase().includes(q) ||
-        p.number.toString().includes(q)
+        p.number.toString().includes(q) ||
+        getPlayerSeason(p, defaultSeason).toLowerCase().includes(q)
       );
     })
-    .sort((a, b) => a.number - b.number);
+    .sort(
+      (a, b) =>
+        a.number - b.number ||
+        getPlayerSeason(b, defaultSeason).localeCompare(getPlayerSeason(a, defaultSeason))
+    );
+
+  const activeTargetSeason = selectedSeason === 'all' ? defaultSeason : selectedSeason;
+
+  const copyableSourceSeasons = useMemo(() => {
+    if (selectedSeason === 'all') return [];
+    return availableSeasons.filter(
+      (s) =>
+        s !== selectedSeason &&
+        players.some((p) => getPlayerSeason(p, defaultSeason) === s)
+    );
+  }, [availableSeasons, players, selectedSeason, defaultSeason]);
+
+  const openCopySeasonModal = () => {
+    playClickSound();
+    triggerHaptic(20);
+    setCopySourceSeason(copyableSourceSeasons[0] || '');
+    setIsCopySeasonOpen(true);
+  };
+
+  const handleConfirmCopySeason = async () => {
+    if (!copySourceSeason || selectedSeason === 'all') return;
+    const sourcePlayers = players.filter(
+      (p) => getPlayerSeason(p, defaultSeason) === copySourceSeason
+    );
+    if (sourcePlayers.length === 0) return;
+
+    const existingTargetNums = new Set(
+      players
+        .filter((p) => getPlayerSeason(p, defaultSeason) === selectedSeason)
+        .map((p) => Number(p.number))
+    );
+
+    const toClone = sourcePlayers.filter((p) => !existingTargetNums.has(Number(p.number)));
+    if (toClone.length === 0) {
+      setCopyBannerMsg(
+        `Wszystkie numery z sezonu ${copySourceSeason} są już obecne w sezonie ${selectedSeason}.`
+      );
+      setIsCopySeasonOpen(false);
+      return;
+    }
+
+    setIsCopyingSeason(true);
+    try {
+      const cloned: Player[] = toClone.map((p, idx) => ({
+        ...p,
+        id: readOnly
+          ? `local-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 6)}`
+          : `player-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
+        season: selectedSeason,
+        createdAt: Date.now() + idx,
+      }));
+      if (onSavePlayersBulk) {
+        await onSavePlayersBulk(cloned);
+      } else if (onSavePlayer) {
+        for (const cp of cloned) {
+          await onSavePlayer(cp);
+        }
+      }
+      playClickSound();
+      triggerHaptic(35);
+      setIsCopySeasonOpen(false);
+      setCopyBannerMsg(
+        `Skopiowano ${cloned.length} zawodników z sezonu ${copySourceSeason} do sezonu ${selectedSeason}.`
+      );
+    } finally {
+      setIsCopyingSeason(false);
+    }
+  };
 
   const openAddModal = () => {
     playClickSound();
@@ -118,6 +234,7 @@ export const RosterManagement: React.FC<RosterManagementProps> = ({
     setLastName('');
     setNumber('');
     setPosition('PG');
+    setFormSeason(activeTargetSeason);
     setNotes('');
     setPhoto('');
     setFormError(null);
@@ -132,6 +249,7 @@ export const RosterManagement: React.FC<RosterManagementProps> = ({
     setLastName(player.lastName);
     setNumber(player.number.toString());
     setPosition(player.position || 'PG');
+    setFormSeason(getPlayerSeason(player, defaultSeason));
     setNotes(player.notes || '');
     setPhoto(player.photo || '');
     setFormError(null);
@@ -141,7 +259,11 @@ export const RosterManagement: React.FC<RosterManagementProps> = ({
   const openBulkModal = () => {
     playClickSound();
     triggerHaptic(20);
-    const sorted = [...players].sort((a, b) => a.number - b.number);
+    const targetSeason = activeTargetSeason;
+    setBulkSeason(targetSeason);
+    const sorted = [...players]
+      .filter((p) => getPlayerSeason(p, defaultSeason) === targetSeason)
+      .sort((a, b) => a.number - b.number);
     const initialRows: BulkRowDraft[] =
       sorted.length > 0
         ? sorted.map((p) => ({
@@ -262,6 +384,7 @@ export const RosterManagement: React.FC<RosterManagementProps> = ({
             ? `local-${Date.now()}-${i}-${Math.random().toString(36).slice(2, 6)}`
             : `player-${Date.now()}-${i}-${Math.random().toString(36).slice(2, 6)}`),
         teamCategory: 'TEAM',
+        season: bulkSeason.trim() || defaultSeason,
         firstName: row.firstName.trim(),
         lastName: row.lastName.trim(),
         number: numVal,
@@ -293,7 +416,7 @@ export const RosterManagement: React.FC<RosterManagementProps> = ({
   };
 
   const parsedTextPreview = bulkText.trim()
-    ? parsePlayerText(bulkText, 'TEAM')
+    ? parsePlayerText(bulkText, 'TEAM', bulkSeason.trim() || defaultSeason)
     : [];
 
   const handleSaveBulkText = async () => {
@@ -307,6 +430,7 @@ export const RosterManagement: React.FC<RosterManagementProps> = ({
     try {
       const normalized = parsedTextPreview.map((p, idx) => ({
         ...p,
+        season: bulkSeason.trim() || defaultSeason,
         id: readOnly
           ? `local-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 6)}`
           : p.id,
@@ -371,7 +495,8 @@ export const RosterManagement: React.FC<RosterManagementProps> = ({
 
     const playerToSave: Player = {
       id: editingPlayer ? editingPlayer.id : newPlayerId,
-      teamCategory: 'TEAM',
+      teamCategory: editingPlayer?.teamCategory || 'TEAM',
+      season: formSeason.trim() || defaultSeason,
       firstName: firstName.trim(),
       lastName: lastName.trim(),
       number: numVal,
@@ -397,6 +522,7 @@ export const RosterManagement: React.FC<RosterManagementProps> = ({
 
   useBackHandler(isModalOpen, () => setIsModalOpen(false), 'roster-player-form');
   useBackHandler(isBulkModalOpen, () => setIsBulkModalOpen(false), 'roster-bulk-form');
+  useBackHandler(isCopySeasonOpen, () => setIsCopySeasonOpen(false), 'roster-copy-season');
   useBackHandler(Boolean(playerToDelete), () => setPlayerToDelete(null), 'roster-delete');
   useBackHandler(
     Boolean(selectedProfilePlayer),
@@ -430,17 +556,36 @@ export const RosterManagement: React.FC<RosterManagementProps> = ({
   };
 
   const parsedSingleNum = parseInt(number.trim(), 10);
+  const resolvedFormSeason = formSeason.trim() || defaultSeason;
   const matchingExistingPlayer =
     !editingPlayer && !isNaN(parsedSingleNum)
-      ? players.find((p) => p.number === parsedSingleNum)
+      ? players.find(
+          (p) =>
+            p.number === parsedSingleNum &&
+            getPlayerSeason(p, defaultSeason) === resolvedFormSeason
+        )
       : undefined;
 
   const isJerseyNumberLocked = Boolean(
     readOnly && editingPlayer && !editingPlayer.id.startsWith('local-')
   );
 
-  const seasonStats = calculateSeasonAverages(filteredPlayers, matches);
-  const getPlayerStats = (id: string) => seasonStats.find((s) => s.playerId === id);
+  // Compute stats per player within their own season so duplicate jersey numbers across seasons never cross-contaminate
+  const playerStatsMap = useMemo(() => {
+    const map = new Map<string, PlayerCareerAverages>();
+    const seasonsPresent = Array.from(
+      new Set(filteredPlayers.map((p) => getPlayerSeason(p, defaultSeason)))
+    );
+    for (const s of seasonsPresent) {
+      const sPlayers = players.filter((p) => getPlayerSeason(p, defaultSeason) === s);
+      const sMatches = matches.filter((m) => getMatchSeason(m, defaultSeason) === s);
+      const avgs = calculateSeasonAverages(sPlayers, sMatches, defaultSeason);
+      avgs.forEach((a) => map.set(a.playerId, a));
+    }
+    return map;
+  }, [filteredPlayers, players, matches, defaultSeason]);
+
+  const getPlayerStats = (id: string) => playerStatsMap.get(id);
 
   const clubName = clubProfile?.name || 'Moja Drużyna Koszykarska';
   const season = clubProfile?.season || '2026/2027';
@@ -458,7 +603,7 @@ export const RosterManagement: React.FC<RosterManagementProps> = ({
                 : `${t('roster.title')} ${clubName}`}
             </h1>
             <span className="text-[10px] text-amber-300 font-black px-2.5 py-0.5 rounded-full bg-amber-500/20 border border-amber-500/40">
-              {t('home.seasonBadge')} {season}
+              {t('home.seasonBadge')} {selectedSeason === 'all' ? 'Wszystkie' : selectedSeason}
             </span>
             {readOnly && (
               <span className="text-[10px] text-emerald-400 font-bold px-2 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-500/30">
@@ -469,17 +614,96 @@ export const RosterManagement: React.FC<RosterManagementProps> = ({
           <p className="text-xs sm:text-sm text-slate-400">
             {readOnly
               ? `${t('roster.subtitleReadOnly')} ${clubName} • ${t('home.seasonBadge')} ${season}`
-              : `${t('roster.subtitleCoach')} ${clubName} • Liczba zawodników: ${players.length}`}
+              : `${t('roster.subtitleCoach')} ${clubName} • W tym sezonie: ${seasonPlayers.length} (łącznie: ${players.length})`}
           </p>
         </div>
 
         <div className="flex items-center gap-2 px-3 py-1.5 rounded-xl bg-slate-950 border border-slate-800 text-xs font-mono text-slate-300 shrink-0">
           <Users className="w-4 h-4 text-amber-400" />
           <span>
-            Skład: <strong className="text-white">{players.length}</strong>
+            Skład: <strong className="text-white">{seasonPlayers.length}</strong>
           </span>
         </div>
       </div>
+
+      {/* Season Filter Switcher for Multi-Season Rosters (Allows duplicate jersey numbers across seasons) */}
+      <div className="bg-slate-900 border border-slate-800 rounded-2xl p-3 sm:p-3.5 shadow-lg flex flex-col md:flex-row md:items-center justify-between gap-2.5">
+        <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5 scrollbar-none flex-wrap">
+          <span className="text-xs font-black uppercase tracking-wider text-slate-400 mr-1 flex items-center gap-1 shrink-0">
+            <Layers className="w-3.5 h-3.5 text-amber-400" />
+            Sezon kadry:
+          </span>
+          {availableSeasons.map((s) => {
+            const count = players.filter((p) => getPlayerSeason(p, defaultSeason) === s).length;
+            return (
+              <button
+                key={s}
+                type="button"
+                onClick={() => {
+                  playClickSound();
+                  triggerHaptic(20);
+                  setSelectedSeason(s);
+                  setCopyBannerMsg(null);
+                }}
+                className={`px-3 py-1.5 rounded-xl text-xs font-bold transition flex items-center gap-1.5 ${
+                  selectedSeason === s
+                    ? 'bg-amber-500 text-slate-950 font-black shadow-md'
+                    : 'bg-slate-950 text-slate-400 hover:text-white border border-slate-800 hover:border-slate-700'
+                }`}
+              >
+                <span>{s}</span>
+                <span className="text-[10px] px-1.5 py-0.2 rounded-full bg-black/20 font-mono">
+                  {count}
+                </span>
+              </button>
+            );
+          })}
+          <button
+            type="button"
+            onClick={() => {
+              playClickSound();
+              triggerHaptic(20);
+              setSelectedSeason('all');
+              setCopyBannerMsg(null);
+            }}
+            className={`px-3 py-1.5 rounded-xl text-xs font-bold transition flex items-center gap-1.5 ${
+              selectedSeason === 'all'
+                ? 'bg-amber-500 text-slate-950 font-black shadow-md'
+                : 'bg-slate-950 text-slate-400 hover:text-white border border-slate-800 hover:border-slate-700'
+            }`}
+          >
+            <span>Wszystkie</span>
+            <span className="text-[10px] px-1.5 py-0.2 rounded-full bg-black/20 font-mono">
+              {players.length}
+            </span>
+          </button>
+        </div>
+
+        {selectedSeason !== 'all' && copyableSourceSeasons.length > 0 && (onSavePlayersBulk || onSavePlayer) && (
+          <button
+            type="button"
+            onClick={openCopySeasonModal}
+            className="flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-sky-300 border border-sky-500/30 text-xs font-bold transition active:scale-95 shrink-0"
+            title="Skopiuj zawodników z innego sezonu do aktualnie wybranego sezonu"
+          >
+            <Copy className="w-3.5 h-3.5" />
+            <span>Skopiuj skład z innego sezonu</span>
+          </button>
+        )}
+      </div>
+
+      {copyBannerMsg && (
+        <div className="p-3 rounded-2xl bg-sky-950/40 border border-sky-500/40 text-sky-200 text-xs font-semibold flex items-center justify-between gap-2">
+          <span>{copyBannerMsg}</span>
+          <button
+            type="button"
+            onClick={() => setCopyBannerMsg(null)}
+            className="text-sky-300 hover:text-white"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
 
       {/* Parent / Spectator local privacy note */}
       {readOnly && (
@@ -635,6 +859,11 @@ export const RosterManagement: React.FC<RosterManagementProps> = ({
                         <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-slate-800 text-slate-400">
                           {player.position || t('box.player')}
                         </span>
+                        {(selectedSeason === 'all' || (numberCountsAcrossSeasons.get(Number(player.number)) || 0) > 1) && (
+                          <span className="text-[9px] font-mono font-bold px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30">
+                            {getPlayerSeason(player, defaultSeason)}
+                          </span>
+                        )}
                         {readOnly && isLocalOnly && (
                           <span className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
                             Lokalnie
@@ -902,9 +1131,43 @@ export const RosterManagement: React.FC<RosterManagementProps> = ({
                 </div>
               </div>
 
+              <div>
+                <label className="block text-xs font-bold text-slate-400 mb-1">
+                  Sezon zawodnika:
+                </label>
+                <div className="flex items-center gap-2 flex-wrap">
+                  <input
+                    type="text"
+                    value={formSeason}
+                    onChange={(e) => setFormSeason(e.target.value)}
+                    placeholder="np. 2026/2027"
+                    className="w-36 bg-slate-950 border border-slate-700 rounded-xl px-3 py-1.5 text-xs font-mono font-bold text-amber-300 focus:outline-none focus:border-amber-500"
+                  />
+                  <div className="flex items-center gap-1 flex-wrap">
+                    {availableSeasons.slice(0, 4).map((s) => (
+                      <button
+                        key={s}
+                        type="button"
+                        onClick={() => setFormSeason(s)}
+                        className={`px-2 py-1 rounded-lg text-[10px] font-bold border transition ${
+                          formSeason === s
+                            ? 'bg-amber-500 text-slate-950 border-amber-500'
+                            : 'bg-slate-950 text-slate-400 border-slate-800 hover:text-white'
+                        }`}
+                      >
+                        {s}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <p className="text-[10px] text-slate-500 mt-1">
+                  Różni zawodnicy z tym samym numerem mogą grać w osobnych sezonach.
+                </p>
+              </div>
+
               {matchingExistingPlayer && (
                 <div className="p-2.5 rounded-xl bg-amber-500/10 border border-amber-500/30 text-[11px] text-amber-200 leading-snug">
-                  Zawodnik <strong className="font-mono">#{matchingExistingPlayer.number}</strong> istnieje już w składzie — zapis uzupełni jego lokalne imię, nazwisko i zdjęcie, zachowując powiązanie ze statystykami meczowymi.
+                  Zawodnik <strong className="font-mono">#{matchingExistingPlayer.number}</strong> istnieje już w kadrze sezonu <strong>{resolvedFormSeason}</strong> — zapis uzupełni jego lokalne imię, nazwisko i zdjęcie, zachowując powiązanie ze statystykami meczowymi.
                 </div>
               )}
 
@@ -955,7 +1218,7 @@ export const RosterManagement: React.FC<RosterManagementProps> = ({
               <div>
                 <h3 className="text-base font-black text-white flex items-center gap-2">
                   <Table2 className="w-5 h-5 text-amber-400" />
-                  <span>Wprowadź lub uzupełnij całą drużynę</span>
+                  <span>Wprowadź lub uzupełnij drużynę ({bulkSeason})</span>
                 </h3>
                 <p className="text-[11px] text-slate-400 mt-0.5">
                   {readOnly
@@ -970,6 +1233,26 @@ export const RosterManagement: React.FC<RosterManagementProps> = ({
               >
                 <X className="w-5 h-5" />
               </button>
+            </div>
+
+            <div className="flex items-center justify-between gap-2 mt-2.5 px-2.5 py-2 rounded-xl bg-slate-950 border border-slate-800 shrink-0 flex-wrap">
+              <span className="text-[11px] font-bold text-slate-400">Sezon docelowy kadry:</span>
+              <div className="flex items-center gap-1.5 flex-wrap">
+                {availableSeasons.map((s) => (
+                  <button
+                    key={s}
+                    type="button"
+                    onClick={() => setBulkSeason(s)}
+                    className={`px-2 py-0.5 rounded-lg text-[10px] font-bold border transition ${
+                      bulkSeason === s
+                        ? 'bg-amber-500 text-slate-950 border-amber-500'
+                        : 'bg-slate-900 text-slate-400 border-slate-800 hover:text-white'
+                    }`}
+                  >
+                    {s}
+                  </button>
+                ))}
+              </div>
             </div>
 
             {/* Mode Switcher */}
@@ -1252,7 +1535,11 @@ export const RosterManagement: React.FC<RosterManagementProps> = ({
                   ) : (
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
                       {parsedTextPreview.map((p, idx) => {
-                        const existingMatch = players.find((ep) => ep.number === p.number);
+                        const existingMatch = players.find(
+                          (ep) =>
+                            ep.number === p.number &&
+                            getPlayerSeason(ep, defaultSeason) === (bulkSeason.trim() || defaultSeason)
+                        );
                         return (
                           <div
                             key={`${p.number}-${idx}`}
@@ -1371,11 +1658,78 @@ export const RosterManagement: React.FC<RosterManagementProps> = ({
         </div>
       )}
 
+      {/* Copy Roster From Another Season Modal */}
+      {isCopySeasonOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/85 animate-in fade-in duration-150">
+          <div className="w-full max-w-md rounded-2xl bg-slate-900 border border-slate-800 p-5 shadow-2xl text-slate-100 space-y-4">
+            <div className="flex items-center justify-between border-b border-slate-800 pb-3">
+              <div className="flex items-center gap-2">
+                <Copy className="w-5 h-5 text-sky-400" />
+                <h3 className="text-sm font-bold text-white">
+                  Skopiuj skład do sezonu {selectedSeason}
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setIsCopySeasonOpen(false)}
+                className="p-1 rounded-lg text-slate-400 hover:text-white"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="space-y-2 text-xs">
+              <p className="text-slate-300 leading-relaxed">
+                Wybierz sezon źródłowy. Zawodnicy otrzymają osobne profile w sezonie{' '}
+                <strong className="text-amber-300">{selectedSeason}</strong> (numery już obecne w tym sezonie nie zostaną nadpisane).
+              </p>
+
+              <label className="block text-slate-400 font-bold pt-1">Sezon źródłowy:</label>
+              <select
+                value={copySourceSeason}
+                onChange={(e) => setCopySourceSeason(e.target.value)}
+                className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs font-semibold text-white focus:outline-none focus:border-sky-500"
+              >
+                {copyableSourceSeasons.map((s) => {
+                  const cnt = players.filter((p) => getPlayerSeason(p, defaultSeason) === s).length;
+                  return (
+                    <option key={s} value={s}>
+                      Sezon {s} ({cnt} zawodników)
+                    </option>
+                  );
+                })}
+              </select>
+            </div>
+
+            <div className="flex gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setIsCopySeasonOpen(false)}
+                className="flex-1 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 font-semibold text-xs transition"
+              >
+                Anuluj
+              </button>
+              <button
+                type="button"
+                disabled={isCopyingSeason || !copySourceSeason}
+                onClick={handleConfirmCopySeason}
+                className="flex-1 py-2.5 rounded-xl bg-sky-500 hover:bg-sky-400 disabled:opacity-50 text-slate-950 font-black text-xs transition flex items-center justify-center gap-1.5"
+              >
+                <Copy className="w-3.5 h-3.5" />
+                <span>{isCopyingSeason ? 'Kopiowanie...' : 'Kopiuj zawodników'}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Player Profile Details Modal */}
       {selectedProfilePlayer && (
         <PlayerProfileModal
           player={selectedProfilePlayer}
           matches={matches}
+          allPlayers={players}
+          clubSeason={clubProfile?.season}
           onClose={() => setSelectedProfilePlayer(null)}
         />
       )}

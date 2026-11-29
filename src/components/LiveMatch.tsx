@@ -6,7 +6,7 @@ import { PlayerSelector } from './PlayerSelector';
 import { ActionKeypad } from './ActionKeypad';
 import { BoxScoreTable } from './BoxScoreTable';
 import { PlayByPlayModal } from './PlayByPlayModal';
-import { calculatePlayerStats, getEventPoints, recalculateMatchScores } from '../services/statsCalculator';
+import { calculatePlayerStats, getEventPoints, recalculateMatchScores, resolveRosterForMatch } from '../services/statsCalculator';
 import { applyMatchLineupChange } from '../services/playingTime';
 import { announcePlay, triggerHaptic, playClickSound, playScoreSound } from '../services/tts';
 import { useBackHandler } from '../services/navigationHistory';
@@ -239,12 +239,15 @@ export const LiveMatch: React.FC<LiveMatchProps> = ({
   const isTablet = viewMode === 'tablet' || (viewMode === 'auto' && isScreenLandscape);
 
   // Roster players for this match
-  const rosterPlayers = players.filter((p) =>
-    match.rosterPlayerIds?.includes(p.id)
-  );
+  const rosterPlayers = resolveRosterForMatch(match, players, clubProfile?.season);
 
-  const selectedPlayer = players.find((p) => p.id === selectedPlayerId) || null;
-  const selectedPlayerStats = selectedPlayer ? calculatePlayerStats(selectedPlayer, match.events, match) : null;
+  const selectedPlayer =
+    rosterPlayers.find((p) => p.id === selectedPlayerId) ||
+    players.find((p) => p.id === selectedPlayerId) ||
+    null;
+  const selectedPlayerStats = selectedPlayer
+    ? calculatePlayerStats(selectedPlayer, match.events, match, players, clubProfile?.season)
+    : null;
   const selectedPlayerPoints = selectedPlayerStats ? selectedPlayerStats.pts : 0;
   const selectedPlayerEval = selectedPlayerStats ? selectedPlayerStats.eval : 0;
 
@@ -684,6 +687,7 @@ export const LiveMatch: React.FC<LiveMatchProps> = ({
                 players={rosterPlayers.length > 0 ? rosterPlayers : players}
                 selectedPlayerId={trackedPlayerId}
                 onSelectPlayer={setTrackedPlayerId}
+                clubSeason={clubProfile?.season}
               />
               <LivePlayByPlayStream
                 match={match}

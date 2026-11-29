@@ -1,6 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import { Match, Player } from '../types/basketball';
-import { calculatePlayerStats, formatSecondsToMMSS } from '../services/statsCalculator';
+import { calculatePlayerStats, formatSecondsToMMSS, resolveRosterForMatch } from '../services/statsCalculator';
 import { getPlayerFullName } from '../services/playerDisplay';
 import { playClickSound, triggerHaptic } from '../services/tts';
 import { UserCheck, ArrowLeftRight, Clock } from 'lucide-react';
@@ -10,6 +10,7 @@ interface SpectatorPlayerTrackerProps {
   players: Player[];
   selectedPlayerId: string | null;
   onSelectPlayer: (playerId: string | null) => void;
+  clubSeason?: string;
 }
 
 export const SpectatorPlayerTracker: React.FC<SpectatorPlayerTrackerProps> = ({
@@ -17,28 +18,13 @@ export const SpectatorPlayerTracker: React.FC<SpectatorPlayerTrackerProps> = ({
   players,
   selectedPlayerId,
   onSelectPlayer,
+  clubSeason,
 }) => {
   const [showPicker, setShowPicker] = useState<boolean>(!selectedPlayerId);
 
   const availablePlayers = useMemo(() => {
-    const map = new Map<string, Player>();
-    players.forEach((p) => map.set(p.id, p));
-
-    match.events.forEach((e) => {
-      if (e.team === 'our' && e.playerId && !map.has(e.playerId)) {
-        map.set(e.playerId, {
-          id: e.playerId,
-          teamCategory: match.teamCategory || 'TEAM',
-          firstName: '',
-          lastName: '',
-          number: e.playerNumber ?? 0,
-          createdAt: 0,
-        });
-      }
-    });
-
-    return Array.from(map.values()).sort((a, b) => a.number - b.number);
-  }, [players, match.events, match.teamCategory]);
+    return resolveRosterForMatch(match, players, clubSeason);
+  }, [players, match, clubSeason]);
 
   const trackedPlayer = useMemo(
     () => availablePlayers.find((p) => p.id === selectedPlayerId) || null,
@@ -47,8 +33,8 @@ export const SpectatorPlayerTracker: React.FC<SpectatorPlayerTrackerProps> = ({
 
   const stats = useMemo(() => {
     if (!trackedPlayer) return null;
-    return calculatePlayerStats(trackedPlayer, match.events, match);
-  }, [trackedPlayer, match]);
+    return calculatePlayerStats(trackedPlayer, match.events, match, availablePlayers, clubSeason);
+  }, [trackedPlayer, match, availablePlayers, clubSeason]);
 
   const isOnCourt = trackedPlayer ? match.onCourtPlayerIds.includes(trackedPlayer.id) : false;
 

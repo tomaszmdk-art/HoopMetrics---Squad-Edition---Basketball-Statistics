@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { ClubProfile, Match, Player, TeamCategory, DEFAULT_SEASONS, getMatchSeason } from '../types/basketball';
+import { ClubProfile, Match, Player, TeamCategory, DEFAULT_SEASONS, getMatchSeason, getPlayerSeason } from '../types/basketball';
 import { X, Trophy, Users, MapPin, Calendar, Clock, Check, Award } from 'lucide-react';
 import { playClickSound, triggerHaptic } from '../services/tts';
 import { initializePlayingTimeForStarters } from '../services/playingTime';
@@ -43,19 +43,40 @@ export const NewMatchModal: React.FC<NewMatchModalProps> = ({
   const [quarterMinutes, setQuarterMinutes] = useState(8);
   const [selectedPlayerIds, setSelectedPlayerIds] = useState<string[]>([]);
   const [onCourtPlayerIds, setOnCourtPlayerIds] = useState<string[]>([]);
+  const [showAllSeasonsRoster, setShowAllSeasonsRoster] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
 
-  const teamPlayers = players;
+  const defaultSeason = clubProfile?.season || '2026/2027';
+  const matchSeason = season.trim() || defaultSeason;
+  const seasonScopedPlayers = players.filter(
+    (p) => getPlayerSeason(p, defaultSeason) === matchSeason
+  );
+  const distinctSeasonCount = new Set(
+    players.map((p) => getPlayerSeason(p, defaultSeason))
+  ).size;
+  const hasMultipleSeasons = distinctSeasonCount > 1;
+  const teamPlayers =
+    showAllSeasonsRoster || seasonScopedPlayers.length === 0 ? players : seasonScopedPlayers;
 
-  // Initialize roster when modal opens
   useEffect(() => {
     if (isOpen) {
-      const allIds = players.map((p) => p.id);
+      setShowAllSeasonsRoster(false);
+    }
+  }, [isOpen]);
+
+  // Initialize roster when modal opens or season filter changes
+  useEffect(() => {
+    if (isOpen) {
+      const activePool =
+        showAllSeasonsRoster || seasonScopedPlayers.length === 0
+          ? players
+          : seasonScopedPlayers;
+      const allIds = activePool.map((p) => p.id);
       setSelectedPlayerIds(allIds);
       setOnCourtPlayerIds(allIds.slice(0, 5));
       setFormError(null);
     }
-  }, [isOpen, players]);
+  }, [isOpen, matchSeason, showAllSeasonsRoster, players.length]);
 
   if (!isOpen) return null;
 
@@ -299,14 +320,34 @@ export const NewMatchModal: React.FC<NewMatchModalProps> = ({
               </span>
             </div>
 
-            <p className="text-[11px] text-slate-400 mb-2">
-              Zaznacz zawodników powołanych na mecz. Gwiazdka ⭐ oznacza pierwszą piątkę (5 graczy rozpoczynających mecz).
-            </p>
+            <div className="flex items-center justify-between gap-2 flex-wrap mb-2">
+              <p className="text-[11px] text-slate-400">
+                Zaznacz zawodników powołanych na mecz. Gwiazdka ⭐ oznacza pierwszą piątkę (5 graczy rozpoczynających mecz).
+              </p>
+              {(hasMultipleSeasons || (players.length > 0 && seasonScopedPlayers.length === 0)) && (
+                <button
+                  type="button"
+                  onClick={() => setShowAllSeasonsRoster((v) => !v)}
+                  className="px-2 py-0.5 rounded-lg bg-slate-950 border border-slate-700 text-[10px] font-bold text-amber-300 hover:border-amber-500/60 transition shrink-0"
+                >
+                  {showAllSeasonsRoster || seasonScopedPlayers.length === 0
+                    ? `Wszystkie sezony (${players.length})`
+                    : `Tylko sezon ${matchSeason} (${seasonScopedPlayers.length}) • Pokaż wszystkie`}
+                </button>
+              )}
+            </div>
+
+            {players.length > 0 && seasonScopedPlayers.length === 0 && (
+              <div className="mb-2 p-2 rounded-xl bg-amber-500/10 border border-amber-500/30 text-[11px] text-amber-200">
+                Brak przypisanego składu bezpośrednio do sezonu <strong>{matchSeason}</strong> — wyświetlono wszystkich dostępnych zawodników.
+              </div>
+            )}
 
             <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 max-h-56 overflow-y-auto pr-1">
               {teamPlayers.map((player) => {
                 const isSelected = selectedPlayerIds.includes(player.id);
                 const isStarter = onCourtPlayerIds.includes(player.id);
+                const pSeason = getPlayerSeason(player, defaultSeason);
 
                 return (
                   <div
@@ -330,6 +371,11 @@ export const NewMatchModal: React.FC<NewMatchModalProps> = ({
                       <span className="text-xs font-semibold truncate">
                         {player.lastName?.trim() || player.firstName?.trim() || 'Zawodnik'}
                       </span>
+                      {hasMultipleSeasons && (showAllSeasonsRoster || seasonScopedPlayers.length === 0) && (
+                        <span className="text-[9px] font-mono text-slate-400 shrink-0">
+                          ({pSeason})
+                        </span>
+                      )}
                     </button>
 
                     {isSelected && (

@@ -1,4 +1,4 @@
-import { ClubProfile, Match, Player, TeamCategory } from '../types/basketball';
+import { ClubProfile, Match, Player, TeamCategory, getPlayerSeason } from '../types/basketball';
 import {
   saveClubProfile,
   saveMatchesBulk,
@@ -560,8 +560,9 @@ export async function executeTeamImport(
     await saveClubProfile(finalClub);
   }
 
-  // 2. Players — match imported players to existing room players across both merge & overwrite
-  //    so existing player IDs (and all MatchEvent / playing-time statistics) stay intact.
+  // 2. Players — match imported players to existing room players within compatible seasons
+  //    so existing player IDs (and all MatchEvent / playing-time statistics) stay intact
+  //    while allowing distinct players with the same jersey number across different seasons.
   const referencedIds = collectMatchReferencedPlayerIds(currentMatches);
   const prioritizedExisting = [...currentPlayers].sort((a, b) => {
     const aServer = a.id.startsWith('local-') ? 1 : 0;
@@ -573,50 +574,88 @@ export async function executeTeamImport(
     return (a.createdAt || 0) - (b.createdAt || 0);
   });
 
+  const fallbackImportSeason =
+    preview.clubProfile?.season?.trim() || finalClub.season?.trim() || '2026/2027';
+
   const normalizedIncoming = preview.players.map((p) => ({
     ...p,
     number: Number(p.number),
     teamCategory: p.teamCategory || 'TEAM',
+    season: p.season?.trim() || fallbackImportSeason,
   }));
+
+  const targetSeasonsSet = new Set<string>(
+    normalizedIncoming.map((p) => p.season).filter((s): s is string => Boolean(s))
+  );
+
+  const hasExplicitSeasonFor = (seasonVal: string) =>
+    currentPlayers.some(
+      (cur) => Boolean(cur.season?.trim()) && getPlayerSeason(cur, fallbackImportSeason) === seasonVal
+    );
 
   const matchedExistingByImportIdx = new Map<number, Player>();
   const usedExistingIds = new Set<string>();
 
-  // Pass 1: exact ID or exact (number, teamCategory)
+  // Pass 1: exact ID or exact (number, teamCategory, season)
   normalizedIncoming.forEach((p, idx) => {
     const pCat = p.teamCategory || 'TEAM';
+    const pSeason = p.season || fallbackImportSeason;
     const byId = prioritizedExisting.find(
       (cur) => !usedExistingIds.has(cur.id) && cur.id === p.id
     );
-    const byNumAndCat = !byId
+    const byNumCatSeason = !byId
       ? prioritizedExisting.find(
           (cur) =>
             !usedExistingIds.has(cur.id) &&
             Number(cur.number) === p.number &&
-            (cur.teamCategory || 'TEAM') === pCat
+            (cur.teamCategory || 'TEAM') === pCat &&
+            getPlayerSeason(cur, fallbackImportSeason) === pSeason
         )
       : undefined;
-    const match = byId || byNumAndCat;
+    const match = byId || byNumCatSeason;
     if (match) {
       matchedExistingByImportIdx.set(idx, match);
       usedExistingIds.add(match.id);
     }
   });
 
-  // Pass 2: cross-category jersey number fallback (e.g. 'TEAM' import vs 'U13'/'U15' room player)
+  // Pass 2: cross-category match within the SAME season
   normalizedIncoming.forEach((p, idx) => {
     if (matchedExistingByImportIdx.has(idx)) return;
-    const byNumberOnly = prioritizedExisting.find(
-      (cur) => !usedExistingIds.has(cur.id) && Number(cur.number) === p.number
+    const pSeason = p.season || fallbackImportSeason;
+    const byNumAndSeason = prioritizedExisting.find(
+      (cur) =>
+        !usedExistingIds.has(cur.id) &&
+        Number(cur.number) === p.number &&
+        getPlayerSeason(cur, fallbackImportSeason) === pSeason
     );
-    if (byNumberOnly) {
-      matchedExistingByImportIdx.set(idx, byNumberOnly);
-      usedExistingIds.add(byNumberOnly.id);
+    if (byNumAndSeason) {
+      matchedExistingByImportIdx.set(idx, byNumAndSeason);
+      usedExistingIds.add(byNumAndSeason.id);
+    }
+  });
+
+  // Pass 3: legacy unseasoned room players fallback (only when existing player has NO explicit season)
+  normalizedIncoming.forEach((p, idx) => {
+    if (matchedExistingByImportIdx.has(idx)) return;
+    const pSeason = p.season || fallbackImportSeason;
+    if (hasExplicitSeasonFor(pSeason)) return;
+    const byLegacyNumberOnly = prioritizedExisting.find(
+      (cur) =>
+        !usedExistingIds.has(cur.id) &&
+        !cur.season?.trim() &&
+        Number(cur.number) === p.number
+    );
+    if (byLegacyNumberOnly) {
+      matchedExistingByImportIdx.set(idx, byLegacyNumberOnly);
+      usedExistingIds.add(byLegacyNumberOnly.id);
     }
   });
 
   const idRemap = new Map<string, string>();
-  const importedNumbersSet = new Set<number>(normalizedIncoming.map((p) => p.number));
+  const importedNumberSeasonSet = new Set<string>(
+    normalizedIncoming.map((p) => `${p.number}::${p.season || fallbackImportSeason}`)
+  );
   const finalPlayerMap = new Map<string, Player>();
   let importedPhotosCount = 0;
 
@@ -648,6 +687,7 @@ export async function executeTeamImport(
         ...p,
         id: targetId,
         number: p.number,
+        season: p.season || existing?.season || fallbackImportSeason,
         teamCategory: resolveCategory(existing, p.teamCategory || 'TEAM'),
         firstName: p.firstName?.trim() ? p.firstName : '',
         lastName: p.lastName?.trim() ? p.lastName : '',
@@ -659,6 +699,21 @@ export async function executeTeamImport(
       finalPlayerMap.set(nextPlayer.id, nextPlayer);
       if (nextPlayer.photo) importedPhotosCount++;
     });
+
+    // Preserve players explicitly belonging to OTHER seasons on roster-only imports (e.g. ŁZKosz)
+    // so overwriting e.g. 2026/2027 never wipes 2025/2026 players sharing jersey numbers.
+    const preserveOtherExplicitSeasons =
+      (preview.preserveExistingMatchesOnOverwrite || preview.matches.length === 0) &&
+      targetSeasonsSet.size > 0;
+
+    if (preserveOtherExplicitSeasons) {
+      for (const cur of currentPlayers) {
+        const curExplicitSeason = cur.season?.trim();
+        if (curExplicitSeason && !targetSeasonsSet.has(curExplicitSeason) && !finalPlayerMap.has(cur.id)) {
+          finalPlayerMap.set(cur.id, cur);
+        }
+      }
+    }
 
     // In spectator mode, preserve unmatched server-synced slots (stripped of local PII)
     // so existing live match events and server polling stay aligned without resurrecting duplicates.
@@ -676,14 +731,15 @@ export async function executeTeamImport(
       }
     }
   } else {
-    // Merge mode: keep existing room players (cleaning stale duplicate local- extras sharing a merged jersey number)
+    // Merge mode: keep existing room players (cleaning stale duplicate local- extras sharing a merged number & season)
     for (const cur of currentPlayers) {
       const isMergedAlready = usedExistingIds.has(cur.id);
+      const curSeason = getPlayerSeason(cur, fallbackImportSeason);
       const isStaleLocalDuplicate =
         !isMergedAlready &&
         cur.id.startsWith('local-') &&
         !referencedIds.has(cur.id) &&
-        importedNumbersSet.has(Number(cur.number));
+        importedNumberSeasonSet.has(`${Number(cur.number)}::${curSeason}`);
       if (!isStaleLocalDuplicate) {
         finalPlayerMap.set(cur.id, cur);
       }
@@ -700,6 +756,7 @@ export async function executeTeamImport(
           ...p,
           id: existing.id,
           number: p.number,
+          season: p.season || existing.season || fallbackImportSeason,
           teamCategory: resolveCategory(existing, p.teamCategory || 'TEAM'),
           firstName: p.firstName?.trim() ? p.firstName : existing.firstName || '',
           lastName: p.lastName?.trim() ? p.lastName : existing.lastName || '',
@@ -718,6 +775,7 @@ export async function executeTeamImport(
         const created: Player = {
           ...p,
           id: targetId,
+          season: p.season || fallbackImportSeason,
           teamCategory: p.teamCategory || 'TEAM',
           createdAt: p.createdAt || Date.now() + idx,
         };

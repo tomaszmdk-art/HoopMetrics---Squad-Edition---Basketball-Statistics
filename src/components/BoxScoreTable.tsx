@@ -82,7 +82,7 @@ export const BoxScoreTable: React.FC<BoxScoreTableProps> = ({
 
   // Calculate box score
   const playerStatsList: PlayerMatchStats[] = rosterPlayers.map((player) =>
-    calculatePlayerStats(player, match.events, match)
+    calculatePlayerStats(player, match.events, match, rosterPlayers, clubProfile?.season)
   );
 
   const teamTotals = calculateTeamStats(playerStatsList);

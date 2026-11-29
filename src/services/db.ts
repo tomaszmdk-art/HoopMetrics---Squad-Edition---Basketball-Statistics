@@ -272,7 +272,11 @@ export async function resetToClubPreset(presetId: string): Promise<{ club: ClubP
 /**
  * Parses raw text lines (from Excel, Word, or manual notes) into structured Player objects.
  */
-export function parsePlayerText(rawText: string, category: TeamCategory = 'TEAM'): Player[] {
+export function parsePlayerText(
+  rawText: string,
+  category: TeamCategory = 'TEAM',
+  season?: string
+): Player[] {
   const lines = rawText.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
   const players: Player[] = [];
 
@@ -316,6 +320,7 @@ export function parsePlayerText(rawText: string, category: TeamCategory = 'TEAM'
     players.push({
       id: `player-${Date.now()}-${i}-${Math.random().toString(36).slice(2, 6)}`,
       teamCategory: category || 'TEAM',
+      ...(season?.trim() ? { season: season.trim() } : {}),
       firstName,
       lastName,
       number: finalNumber,
@@ -328,8 +333,12 @@ export function parsePlayerText(rawText: string, category: TeamCategory = 'TEAM'
   return players;
 }
 
-export async function bulkImportPlayers(category: TeamCategory = 'TEAM', rawText: string): Promise<Player[]> {
-  const parsed = parsePlayerText(rawText, category || 'TEAM');
+export async function bulkImportPlayers(
+  category: TeamCategory = 'TEAM',
+  rawText: string,
+  season?: string
+): Promise<Player[]> {
+  const parsed = parsePlayerText(rawText, category || 'TEAM', season);
   for (const p of parsed) {
     await savePlayer(p);
   }

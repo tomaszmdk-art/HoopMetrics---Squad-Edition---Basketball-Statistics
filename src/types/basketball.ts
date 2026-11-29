@@ -53,6 +53,7 @@ export interface Player {
   lastName: string;
   number: number;
   position?: 'PG' | 'SG' | 'SF' | 'PF' | 'C' | 'OBROŃCA' | 'SKRZYDŁOWY' | 'ŚRODKOWY';
+  season?: string; // np. "2026/2027", "2025/2026"
   notes?: string;
   photo?: string; // base64 Data URL or Image URL
   createdAt: number;
@@ -246,6 +247,16 @@ export function getMatchSeason(match: { season?: string; date?: string }, defaul
     }
   }
   return defaultSeason;
+}
+
+export function getPlayerSeason(
+  player: { season?: string },
+  defaultSeason = '2026/2027'
+): string {
+  if (player.season && player.season.trim()) {
+    return player.season.trim();
+  }
+  return defaultSeason && defaultSeason.trim() ? defaultSeason.trim() : '2026/2027';
 }
 
 export interface AppSettings {

@@ -69,7 +69,7 @@ export const ClubProfileModal: React.FC<ClubProfileModalProps> = ({
   const handleTextChange = (text: string) => {
     setBulkText(text);
     if (text.trim()) {
-      const parsed = parsePlayerText(text, 'TEAM');
+      const parsed = parsePlayerText(text, 'TEAM', profile.season);
       setPreviewPlayers(parsed);
     } else {
       setPreviewPlayers([]);
@@ -82,7 +82,7 @@ export const ClubProfileModal: React.FC<ClubProfileModalProps> = ({
     triggerHaptic(30);
     setIsSaving(true);
     try {
-      const imported = await bulkImportPlayers('TEAM', bulkText);
+      const imported = await bulkImportPlayers('TEAM', bulkText, profile.season);
       setBulkSuccessMsg(`Dodano ${imported.length} zawodników do drużyny!`);
       setBulkText('');
       setPreviewPlayers([]);

@@ -1,6 +1,11 @@
 import React from 'react';
-import { Player, Match } from '../types/basketball';
-import { calculatePlayerStats, formatSecondsToMMSS } from '../services/statsCalculator';
+import { Player, Match, getMatchSeason, getPlayerSeason } from '../types/basketball';
+import {
+  calculatePlayerStats,
+  didPlayerParticipateInMatch,
+  formatSecondsToMMSS,
+  isPlayerDirectlyInMatch,
+} from '../services/statsCalculator';
 import { X, Trophy, Flame, Target, Shield, Award, Calendar } from 'lucide-react';
 import { playClickSound, triggerHaptic } from '../services/tts';
 import { getPlayerFullName } from '../services/playerDisplay';
@@ -8,27 +13,36 @@ import { getPlayerFullName } from '../services/playerDisplay';
 interface PlayerProfileModalProps {
   player: Player | null;
   matches: Match[];
+  allPlayers?: Player[];
+  clubSeason?: string;
   onClose: () => void;
 }
 
 export const PlayerProfileModal: React.FC<PlayerProfileModalProps> = ({
   player,
   matches,
+  allPlayers,
+  clubSeason,
   onClose,
 }) => {
   if (!player) return null;
 
-  // All matches in the active single-team workspace
+  const effectivePlayers = allPlayers && allPlayers.length > 0 ? allPlayers : [player];
+  const playerSeason = getPlayerSeason(player, clubSeason);
   const categoryMatches = matches;
 
-  // Calculate per-match stats for this player
+  // Calculate per-match stats for this player (scoped to player's season unless directly linked by ID)
   const playerGameLogs = categoryMatches
     .map((m) => {
-      const isRostered = m.rosterPlayerIds?.includes(player.id);
-      const hasEvents = m.events.some((e) => e.playerId === player.id);
-      if (!isRostered && !hasEvents && m.events.length > 0) return null;
+      const isDirect = isPlayerDirectlyInMatch(player.id, m);
+      if (!isDirect && player.season?.trim() && getMatchSeason(m, clubSeason) !== playerSeason) {
+        return null;
+      }
+      if (!isDirect && !didPlayerParticipateInMatch(player, m, effectivePlayers, clubSeason)) {
+        return null;
+      }
 
-      const stats = calculatePlayerStats(player, m.events, m);
+      const stats = calculatePlayerStats(player, m.events, m, effectivePlayers, clubSeason);
       return {
         match: m,
         stats,
@@ -102,7 +116,7 @@ export const PlayerProfileModal: React.FC<PlayerProfileModalProps> = ({
                 {getPlayerFullName(player)}
               </h2>
               <p className="text-xs text-slate-400 mt-0.5">
-                Karta Zawodnika{player.teamCategory && player.teamCategory !== 'TEAM' ? ` • ${player.teamCategory}` : ''} • Sezon 2026/2027
+                Karta Zawodnika{player.teamCategory && player.teamCategory !== 'TEAM' ? ` • ${player.teamCategory}` : ''} • Sezon {playerSeason}
               </p>
             </div>
           </div>

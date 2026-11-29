@@ -1,4 +1,4 @@
-import { Match, Player, PlayerCareerAverages, PlayerMatchStats, TeamMatchStats } from '../types/basketball';
+import { Match, Player, PlayerCareerAverages, PlayerMatchStats, TeamMatchStats, getMatchSeason } from '../types/basketball';
 import { calculatePlayerStats, calculateTeamStats, formatSecondsToMMSS } from './statsCalculator';
 import { getClubProfileSync } from './db';
 import { resolveEventPlayerLabel, resolveSubstitutionLabels } from './playerDisplay';
@@ -27,8 +27,9 @@ export function exportMatchBoxScoreCsv(
   const currentClub = clubName || getClubProfileSync()?.name || 'Drużyna Koszykarska';
   const categoryPart = match.teamCategory && match.teamCategory !== 'TEAM' ? ` ${match.teamCategory}` : '';
 
+  const matchSeason = getMatchSeason(match);
   const playerStatsList: PlayerMatchStats[] = rosterPlayers.map((p) =>
-    calculatePlayerStats(p, match.events, match)
+    calculatePlayerStats(p, match.events, match, rosterPlayers, matchSeason)
   );
   const teamTotals: TeamMatchStats = calculateTeamStats(playerStatsList);
   const teamDiff = match.ourScore - match.opponentScore;
@@ -194,7 +195,7 @@ export function exportPlayByPlayCsv(
           e.type.startsWith('OPP')
             ? 'Przeciwnik'
             : e.playerId || e.playerNumber !== undefined
-            ? resolveEventPlayerLabel(e, rosterPlayers, includePersonalData)
+            ? resolveEventPlayerLabel(e, rosterPlayers, includePersonalData, getMatchSeason(match))
             : 'Drużyna'
         }"`,
         e.playerNumber || '-',

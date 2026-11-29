@@ -1,4 +1,4 @@
-import { ClubProfile, Match, MatchEvent, Player } from '../types/basketball';
+import { ClubProfile, Match, MatchEvent, Player, getPlayerSeason } from '../types/basketball';
 
 export const hasPersonalData = (p?: Partial<Player> | null): boolean => {
   if (!p) return false;
@@ -32,7 +32,8 @@ export const getPlayerShortName = (p?: Partial<Player> | null): string => {
 
 export const findPlayerForEvent = (
   event: Pick<MatchEvent, 'playerId' | 'playerNumber'>,
-  players: Player[] = []
+  players: Player[] = [],
+  targetSeason?: string
 ): Player | undefined => {
   if (event.playerId) {
     const byId = players.find((p) => p.id === event.playerId);
@@ -41,6 +42,12 @@ export const findPlayerForEvent = (
   if (event.playerNumber !== undefined) {
     const matchesByNumber = players.filter((p) => p.number === event.playerNumber);
     if (matchesByNumber.length === 1) return matchesByNumber[0];
+    if (matchesByNumber.length > 1 && targetSeason) {
+      const seasonMatches = matchesByNumber.filter(
+        (p) => getPlayerSeason(p, targetSeason) === targetSeason
+      );
+      if (seasonMatches.length === 1) return seasonMatches[0];
+    }
   }
   return undefined;
 };
@@ -48,14 +55,15 @@ export const findPlayerForEvent = (
 export const resolveEventPlayerLabel = (
   event: MatchEvent,
   players: Player[] = [],
-  includePersonalData: boolean = true
+  includePersonalData: boolean = true,
+  targetSeason?: string
 ): string => {
   const numPrefix = event.playerNumber !== undefined ? `#${event.playerNumber}` : '';
   if (!includePersonalData) {
     return event.playerNumber !== undefined ? `Zawodnik #${event.playerNumber}` : 'Zawodnik';
   }
 
-  const matched = findPlayerForEvent(event, players);
+  const matched = findPlayerForEvent(event, players, targetSeason);
   if (matched) {
     const full = `${matched.firstName || ''} ${matched.lastName || ''}`.trim();
     if (full) {
@@ -102,6 +110,7 @@ export const stripPersonalDataFromPlayer = (p: Player): Player => ({
   lastName: '',
   number: p.number,
   ...(p.position ? { position: p.position } : {}),
+  ...(p.season ? { season: p.season } : {}),
   createdAt: p.createdAt,
 });
 
@@ -125,14 +134,20 @@ export const sanitizeClubProfileForServer = (c: ClubProfile): ClubProfile => ({
 
 export const mergeServerPlayersWithLocal = (
   serverPlayers: Player[] = [],
-  localPlayers: Player[] = []
+  localPlayers: Player[] = [],
+  defaultSeason = '2026/2027'
 ): Player[] => {
   const matchedLocalIds = new Set<string>();
   const serverIdSet = new Set(serverPlayers.map((sp) => sp.id));
   const serverNumberCounts = new Map<number, number>();
+  const serverNumSeasonCounts = new Map<string, number>();
+
   for (const sp of serverPlayers) {
     const num = Number(sp.number);
+    const spSeason = getPlayerSeason(sp, defaultSeason);
     serverNumberCounts.set(num, (serverNumberCounts.get(num) || 0) + 1);
+    const key = `${num}::${spSeason}`;
+    serverNumSeasonCounts.set(key, (serverNumSeasonCounts.get(key) || 0) + 1);
   }
 
   const pickStr = (a?: string, b?: string, c?: string): string => {
@@ -149,34 +164,62 @@ export const mergeServerPlayersWithLocal = (
     return undefined;
   };
 
+  const isSeasonCompatibleForNumberMatch = (sp: Player, lp: Player): boolean => {
+    const spSeason = getPlayerSeason(sp, defaultSeason);
+    const lpSeason = getPlayerSeason(lp, defaultSeason);
+    if (spSeason === lpSeason) return true;
+    // Never cross-match two players that explicitly belong to different seasons
+    if (sp.season?.trim() && lp.season?.trim()) return false;
+    // If local or server lacks explicit season, only cross-match when number is unique on server
+    return (serverNumberCounts.get(Number(sp.number)) || 0) <= 1;
+  };
+
   const mergedServer = serverPlayers.map((sp) => {
     const spCategory = sp.teamCategory || 'TEAM';
     const spNum = Number(sp.number);
-    const hasUniqueNumberOnServer = (serverNumberCounts.get(spNum) || 0) <= 1;
+    const spSeason = getPlayerSeason(sp, defaultSeason);
+    const hasUniqueNumberInSeasonOnServer =
+      (serverNumSeasonCounts.get(`${spNum}::${spSeason}`) || 0) <= 1;
+    const hasUniqueNumberAcrossServer = (serverNumberCounts.get(spNum) || 0) <= 1;
 
     const byId = localPlayers.find((lp) => lp.id === sp.id);
     if (byId) {
       matchedLocalIds.add(byId.id);
     }
 
-    const sameCatCandidates = localPlayers.filter(
+    const sameCatSeasonCandidates = localPlayers.filter(
       (lp) =>
         !matchedLocalIds.has(lp.id) &&
         Number(lp.number) === spNum &&
         (lp.teamCategory || 'TEAM') === spCategory &&
+        getPlayerSeason(lp, defaultSeason) === spSeason &&
         !serverIdSet.has(lp.id)
     );
-    const crossCatCandidates = hasUniqueNumberOnServer
+    const sameSeasonCandidates = hasUniqueNumberInSeasonOnServer
       ? localPlayers.filter(
           (lp) =>
             !matchedLocalIds.has(lp.id) &&
             Number(lp.number) === spNum &&
+            getPlayerSeason(lp, defaultSeason) === spSeason &&
+            !serverIdSet.has(lp.id)
+        )
+      : [];
+    const legacyCrossSeasonCandidates = hasUniqueNumberAcrossServer
+      ? localPlayers.filter(
+          (lp) =>
+            !matchedLocalIds.has(lp.id) &&
+            Number(lp.number) === spNum &&
+            isSeasonCompatibleForNumberMatch(sp, lp) &&
             !serverIdSet.has(lp.id)
         )
       : [];
 
     const numberCandidates =
-      sameCatCandidates.length > 0 ? sameCatCandidates : crossCatCandidates;
+      sameCatSeasonCandidates.length > 0
+        ? sameCatSeasonCandidates
+        : sameSeasonCandidates.length > 0
+        ? sameSeasonCandidates
+        : legacyCrossSeasonCandidates;
     const numberWithPii = numberCandidates.find((lp) => hasPersonalData(lp));
     const bestByNumber = numberWithPii || numberCandidates[0];
 
@@ -193,7 +236,8 @@ export const mergeServerPlayersWithLocal = (
       if (
         lp.id.startsWith('local-') &&
         Number(lp.number) === spNum &&
-        ((lp.teamCategory || 'TEAM') === spCategory || hasUniqueNumberOnServer)
+        isSeasonCompatibleForNumberMatch(sp, lp) &&
+        ((lp.teamCategory || 'TEAM') === spCategory || hasUniqueNumberInSeasonOnServer)
       ) {
         matchedLocalIds.add(lp.id);
       }
@@ -211,6 +255,7 @@ export const mergeServerPlayersWithLocal = (
     return {
       ...sp,
       number: spNum,
+      season: sp.season || primaryLocal?.season || secondaryLocal?.season,
       firstName: pickStr(sp.firstName, primaryLocal?.firstName, secondaryLocal?.firstName),
       lastName: pickStr(sp.lastName, primaryLocal?.lastName, secondaryLocal?.lastName),
       photo: pickOpt(sp.photo, primaryLocal?.photo, secondaryLocal?.photo),

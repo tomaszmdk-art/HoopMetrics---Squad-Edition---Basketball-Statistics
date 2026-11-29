@@ -1,5 +1,16 @@
-import { ActionType, Match, MatchEvent, Player, PlayerMatchStats, TeamMatchStats, QuarterScores, PlayerCareerAverages } from '../types/basketball';
-import { getPlayerFullName } from './playerDisplay';
+import {
+  ActionType,
+  Match,
+  MatchEvent,
+  Player,
+  PlayerMatchStats,
+  TeamMatchStats,
+  QuarterScores,
+  PlayerCareerAverages,
+  getMatchSeason,
+  getPlayerSeason,
+} from '../types/basketball';
+import { getPlayerFullName, hasPersonalData } from './playerDisplay';
 
 export function formatSecondsToMMSS(totalSeconds: number): string {
   const safe = Math.max(0, Math.floor(totalSeconds || 0));
@@ -8,11 +19,184 @@ export function formatSecondsToMMSS(totalSeconds: number): string {
   return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
 }
 
-function estimatePlayerQuarterSecondsFromEvents(
-  playerId: string,
+export function findBestPlayerForMatchNumber(
+  num: number,
+  match: Match,
+  allPlayers: Player[],
+  defaultSeason = '2026/2027'
+): Player | undefined {
+  const numMatches = allPlayers.filter((p) => Number(p.number) === Number(num));
+  if (numMatches.length === 0) return undefined;
+
+  const matchSeason = getMatchSeason(match, defaultSeason);
+  const matchCat = match.teamCategory || 'TEAM';
+  const pickPreferred = (candidates: Player[]): Player => {
+    const byCat = candidates.filter((p) => (p.teamCategory || 'TEAM') === matchCat);
+    const pool = byCat.length > 0 ? byCat : candidates;
+    const withPii = pool.find((p) => hasPersonalData(p));
+    return withPii || pool[0];
+  };
+
+  const exactSeason = numMatches.filter(
+    (p) => getPlayerSeason(p, defaultSeason) === matchSeason
+  );
+  if (exactSeason.length === 1) return exactSeason[0];
+  if (exactSeason.length > 1) return pickPreferred(exactSeason);
+
+  // Legacy players without an explicit season field
+  const noExplicitSeason = numMatches.filter((p) => !p.season?.trim());
+  if (noExplicitSeason.length === 1) return noExplicitSeason[0];
+  if (noExplicitSeason.length > 1) return pickPreferred(noExplicitSeason);
+
+  // Single-roster fallback ONLY if no player in the club is explicitly assigned to matchSeason yet
+  // (e.g. matches played before multi-season rosters were created, then roster imported via ŁZKosz).
+  if (numMatches.length === 1) {
+    const hasRosterForMatchSeason = allPlayers.some(
+      (p) => p.season?.trim() && getPlayerSeason(p, defaultSeason) === matchSeason
+    );
+    if (!hasRosterForMatchSeason) {
+      return numMatches[0];
+    }
+  }
+
+  return undefined;
+}
+
+export function isPlayerDirectlyInMatch(playerId: string, match: Match): boolean {
+  if (match.rosterPlayerIds?.includes(playerId)) return true;
+  if (match.onCourtPlayerIds?.includes(playerId)) return true;
+  if (match.playerSecondsPlayed && (match.playerSecondsPlayed[playerId] || 0) > 0) return true;
+  if (
+    match.playerQuarterSecondsPlayed &&
+    Object.values(match.playerQuarterSecondsPlayed).some(
+      (qMap) => (qMap?.[playerId] || 0) > 0
+    )
+  ) {
+    return true;
+  }
+  return (match.events || []).some(
+    (e) =>
+      e.playerId === playerId ||
+      e.subOutPlayerId === playerId ||
+      e.assistedByPlayerId === playerId ||
+      Boolean(e.onCourtPlayerIds?.includes(playerId))
+  );
+}
+
+export interface MatchOrphanAliasResolution {
+  orphanIdToTargetPlayer: Map<string, Player>;
+  orphanNumberToTargetPlayer: Map<number, Player>;
+  playerAliasIds: Map<string, Set<string>>;
+  unresolvedOrphans: Map<string, { number: number; name?: string }>;
+  unresolvedMissingIdNumbers: Map<number, string | undefined>;
+}
+
+export function resolveMatchPlayerAliases(
+  match: Match,
+  allPlayers: Player[] = [],
+  defaultSeason = '2026/2027'
+): MatchOrphanAliasResolution {
+  const allPlayerIdSet = new Set(allPlayers.map((p) => p.id));
+  const orphanIdMeta = new Map<string, { number: number; name?: string }>();
+  const orphanIdToTargetPlayer = new Map<string, Player>();
+  const orphanNumberToTargetPlayer = new Map<number, Player>();
+  const playerAliasIds = new Map<string, Set<string>>();
+  const unresolvedOrphans = new Map<string, { number: number; name?: string }>();
+  const unresolvedMissingIdNumbers = new Map<number, string | undefined>();
+
+  for (const p of allPlayers) {
+    playerAliasIds.set(p.id, new Set([p.id]));
+  }
+
+  for (const e of match.events || []) {
+    if (e.playerId && !allPlayerIdSet.has(e.playerId) && e.playerNumber !== undefined) {
+      const existingMeta = orphanIdMeta.get(e.playerId);
+      orphanIdMeta.set(e.playerId, {
+        number: e.playerNumber,
+        name: existingMeta?.name || e.playerName,
+      });
+    }
+    if (
+      e.subOutPlayerId &&
+      !allPlayerIdSet.has(e.subOutPlayerId) &&
+      e.subOutPlayerNumber !== undefined
+    ) {
+      if (!orphanIdMeta.has(e.subOutPlayerId)) {
+        orphanIdMeta.set(e.subOutPlayerId, { number: e.subOutPlayerNumber });
+      }
+    }
+    if (e.team === 'our' && !e.playerId && e.playerNumber !== undefined) {
+      const target = findBestPlayerForMatchNumber(
+        e.playerNumber,
+        match,
+        allPlayers,
+        defaultSeason
+      );
+      if (target) {
+        orphanNumberToTargetPlayer.set(e.playerNumber, target);
+      } else if (!unresolvedMissingIdNumbers.has(e.playerNumber)) {
+        unresolvedMissingIdNumbers.set(e.playerNumber, e.playerName);
+      }
+    }
+  }
+
+  for (const [orphanId, meta] of orphanIdMeta.entries()) {
+    const target = findBestPlayerForMatchNumber(
+      meta.number,
+      match,
+      allPlayers,
+      defaultSeason
+    );
+    if (target) {
+      orphanIdToTargetPlayer.set(orphanId, target);
+      const set = playerAliasIds.get(target.id) || new Set([target.id]);
+      set.add(orphanId);
+      playerAliasIds.set(target.id, set);
+    } else {
+      unresolvedOrphans.set(orphanId, meta);
+    }
+  }
+
+  return {
+    orphanIdToTargetPlayer,
+    orphanNumberToTargetPlayer,
+    playerAliasIds,
+    unresolvedOrphans,
+    unresolvedMissingIdNumbers,
+  };
+}
+
+function getAliasIdSetForPlayer(
+  player: Player,
+  matchObj?: Match,
+  allPlayers?: Player[],
+  defaultSeason = '2026/2027'
+): { aliasIds: Set<string>; resolution?: MatchOrphanAliasResolution } {
+  if (matchObj && allPlayers && allPlayers.length > 0) {
+    const resolution = resolveMatchPlayerAliases(matchObj, allPlayers, defaultSeason);
+    const aliasIds = resolution.playerAliasIds.get(player.id) || new Set([player.id]);
+    return { aliasIds, resolution };
+  }
+  return { aliasIds: new Set([player.id]) };
+}
+
+function toIdSet(playerIdOrSet: string | Set<string>): Set<string> {
+  return typeof playerIdOrSet === 'string' ? new Set([playerIdOrSet]) : playerIdOrSet;
+}
+
+function lineupHasAny(lineup: string[], idSet: Set<string>): boolean {
+  for (const id of lineup) {
+    if (idSet.has(id)) return true;
+  }
+  return false;
+}
+
+export function estimatePlayerQuarterSecondsFromEvents(
+  playerIdOrSet: string | Set<string>,
   events: MatchEvent[],
   matchObj: Match
 ): Record<number, number> {
+  const idSet = toIdSet(playerIdOrSet);
   const perQuarter: Record<number, number> = { 1: 0, 2: 0, 3: 0, 4: 0, 5: 0 };
   if (!events || events.length === 0) return perQuarter;
 
@@ -66,7 +250,7 @@ function estimatePlayerQuarterSecondsFromEvents(
       const evClock = typeof ev.clockSeconds === 'number' ? ev.clockSeconds : prevClock;
       if (evClock < prevClock) {
         const delta = prevClock - evClock;
-        if (currentLineup.includes(playerId)) {
+        if (lineupHasAny(currentLineup, idSet)) {
           qSeconds += delta;
         }
         prevClock = evClock;
@@ -78,7 +262,7 @@ function estimatePlayerQuarterSecondsFromEvents(
       }
     }
 
-    if (prevClock < qStartClock && currentLineup.includes(playerId)) {
+    if (prevClock < qStartClock && lineupHasAny(currentLineup, idSet)) {
       let endClock = 0;
       if (q === matchObj.currentQuarter) {
         endClock = Math.max(0, Math.min(prevClock, matchObj.clockSeconds ?? prevClock));
@@ -103,51 +287,140 @@ function estimatePlayerQuarterSecondsFromEvents(
 }
 
 function estimatePlayerSecondsFromEvents(
-  playerId: string,
+  playerIdOrSet: string | Set<string>,
   events: MatchEvent[],
   matchObj: Match
 ): number {
-  const byQuarter = estimatePlayerQuarterSecondsFromEvents(playerId, events, matchObj);
+  const byQuarter = estimatePlayerQuarterSecondsFromEvents(playerIdOrSet, events, matchObj);
   return Object.values(byQuarter).reduce((sum, s) => sum + s, 0);
 }
 
 export function calculatePlayerQuarterSeconds(
   playerId: string,
   events: MatchEvent[],
-  matchObj?: Match
+  matchObj?: Match,
+  allPlayers?: Player[],
+  defaultSeason = '2026/2027'
 ): Record<number, number> {
   const result: Record<number, number> = { 1: 0, 2: 0, 3: 0, 4: 0, 5: 0 };
   if (!matchObj) return result;
+
+  let aliasIds = new Set<string>([playerId]);
+  if (allPlayers && allPlayers.length > 0) {
+    const resolution = resolveMatchPlayerAliases(matchObj, allPlayers, defaultSeason);
+    aliasIds = resolution.playerAliasIds.get(playerId) || aliasIds;
+  }
 
   const recorded = matchObj.playerQuarterSecondsPlayed;
   const usesStintTracking =
     matchObj.onCourtEntryClock !== undefined || matchObj.playerBankedQuarterSeconds !== undefined;
   if (recorded && (usesStintTracking || Object.keys(recorded).length > 0)) {
+    let recordedTotal = 0;
     for (const [qStr, playerMap] of Object.entries(recorded)) {
       const qNum = Math.min(Math.max(1, Number(qStr) || 1), 5);
-      result[qNum] = (result[qNum] || 0) + Math.max(0, Math.floor(playerMap?.[playerId] || 0));
+      let qSum = 0;
+      for (const aid of aliasIds) {
+        qSum += Math.max(0, Math.floor(playerMap?.[aid] || 0));
+      }
+      result[qNum] = (result[qNum] || 0) + qSum;
+      recordedTotal += qSum;
     }
-    return result;
+    if (recordedTotal > 0) {
+      return result;
+    }
   }
 
-  const estimated = estimatePlayerQuarterSecondsFromEvents(playerId, events, matchObj);
+  const estimated = estimatePlayerQuarterSecondsFromEvents(aliasIds, events, matchObj);
   const estimatedTotal = Object.values(estimated).reduce((sum, s) => sum + s, 0);
-  const totalRecorded = Math.max(0, Math.floor(matchObj.playerSecondsPlayed?.[playerId] || 0));
+  if (estimatedTotal > 0) {
+    return estimated;
+  }
 
-  if (estimatedTotal === 0 && totalRecorded > 0 && (matchObj.currentQuarter || 1) === 1) {
+  let totalRecorded = 0;
+  for (const aid of aliasIds) {
+    totalRecorded += Math.max(0, Math.floor(matchObj.playerSecondsPlayed?.[aid] || 0));
+  }
+  if (totalRecorded > 0 && (matchObj.currentQuarter || 1) === 1) {
     result[1] = totalRecorded;
     return result;
   }
 
-  return estimated;
+  return result;
+}
+
+function eventBelongsToPlayer(
+  e: MatchEvent,
+  player: Player,
+  aliasIds: Set<string>,
+  resolution?: MatchOrphanAliasResolution
+): boolean {
+  if (e.playerId && aliasIds.has(e.playerId)) return true;
+  if (e.team === 'our' && !e.playerId && e.playerNumber !== undefined) {
+    if (e.playerNumber === player.number) {
+      if (!resolution) return true;
+      const resolvedTarget = resolution.orphanNumberToTargetPlayer.get(e.playerNumber);
+      if (resolvedTarget) return resolvedTarget.id === player.id;
+      return player.id === `legacy-num-${e.playerNumber}`;
+    }
+  }
+  return false;
+}
+
+export function getPlayerEventsInMatch(
+  player: Player,
+  matchObj: Match,
+  allPlayers?: Player[],
+  defaultSeason = '2026/2027'
+): MatchEvent[] {
+  const { aliasIds, resolution } = getAliasIdSetForPlayer(
+    player,
+    matchObj,
+    allPlayers,
+    defaultSeason
+  );
+  return (matchObj.events || []).filter((e) => {
+    if (eventBelongsToPlayer(e, player, aliasIds, resolution)) return true;
+    if (e.subOutPlayerId && aliasIds.has(e.subOutPlayerId)) return true;
+    if (
+      e.type === 'SUBSTITUTION' &&
+      !e.subOutPlayerId &&
+      e.subOutPlayerNumber === player.number
+    ) {
+      if (!resolution) return true;
+      const target = findBestPlayerForMatchNumber(
+        e.subOutPlayerNumber,
+        matchObj,
+        allPlayers || [],
+        defaultSeason
+      );
+      return target ? target.id === player.id : player.id === `legacy-num-${e.subOutPlayerNumber}`;
+    }
+    return false;
+  });
 }
 
 export function calculatePlayerStats(
   player: Player,
   events: MatchEvent[],
-  matchOrOnCourtIds?: Match | string[]
+  matchOrOnCourtIds?: Match | string[],
+  allPlayers?: Player[],
+  defaultSeason = '2026/2027'
 ): PlayerMatchStats {
-  const playerEvents = events.filter((e) => e.playerId === player.id);
+  const matchObj =
+    matchOrOnCourtIds && !Array.isArray(matchOrOnCourtIds) && typeof matchOrOnCourtIds === 'object'
+      ? (matchOrOnCourtIds as Match)
+      : undefined;
+
+  const { aliasIds, resolution } = getAliasIdSetForPlayer(
+    player,
+    matchObj,
+    allPlayers,
+    defaultSeason
+  );
+
+  const playerEvents = events.filter((e) =>
+    eventBelongsToPlayer(e, player, aliasIds, resolution)
+  );
 
   let pts = 0;
   let fg2m = 0;
@@ -215,7 +488,6 @@ export function calculatePlayerStats(
   }
 
   // Obliczenie statystyki +/- (bilans punktowy drużyny podczas obecności zawodnika na parkiecie):
-  // Punkty zdobyte przez drużynę minus punkty stracone na rzecz przeciwnika
   let plusMinus = 0;
   for (const e of events) {
     const { ourPts, oppPts } = getEventPoints(e);
@@ -224,19 +496,21 @@ export function calculatePlayerStats(
 
     let wasOnCourt = false;
     if (e.onCourtPlayerIds && Array.isArray(e.onCourtPlayerIds) && e.onCourtPlayerIds.length > 0) {
-      wasOnCourt = e.onCourtPlayerIds.includes(player.id);
-    } else if (e.playerId === player.id || e.assistedByPlayerId === player.id) {
+      wasOnCourt = lineupHasAny(e.onCourtPlayerIds, aliasIds);
+    } else if (
+      eventBelongsToPlayer(e, player, aliasIds, resolution) ||
+      (e.assistedByPlayerId && aliasIds.has(e.assistedByPlayerId))
+    ) {
       wasOnCourt = true;
     } else if (Array.isArray(matchOrOnCourtIds)) {
-      wasOnCourt = matchOrOnCourtIds.includes(player.id);
-    } else if (matchOrOnCourtIds && typeof matchOrOnCourtIds === 'object') {
-      const matchObj = matchOrOnCourtIds as Match;
-      if (matchObj.onCourtPlayerIds?.includes(player.id)) {
+      wasOnCourt = lineupHasAny(matchOrOnCourtIds, aliasIds);
+    } else if (matchObj) {
+      if (matchObj.onCourtPlayerIds && lineupHasAny(matchObj.onCourtPlayerIds, aliasIds)) {
         wasOnCourt = true;
       } else if (
         matchObj.rosterPlayerIds &&
         matchObj.rosterPlayerIds.length <= 5 &&
-        matchObj.rosterPlayerIds.includes(player.id)
+        lineupHasAny(matchObj.rosterPlayerIds, aliasIds)
       ) {
         wasOnCourt = true;
       }
@@ -256,23 +530,26 @@ export function calculatePlayerStats(
   const totReb = offReb + defReb;
 
   // FIBA Evaluation formula:
-  // (PTS + REB + AST + STL + BLK) - ((FGA - FGM) + (FTA - FTM) + TOV)
   const missedFg = fga - fgm;
   const missedFt = fta - ftm;
   const evalScore = pts + totReb + ast + stl + blk - (missedFg + missedFt + tov);
 
   let secondsPlayed = 0;
-  if (matchOrOnCourtIds && !Array.isArray(matchOrOnCourtIds) && typeof matchOrOnCourtIds === 'object') {
-    const matchObj = matchOrOnCourtIds as Match;
-    const usesStintTracking =
-      matchObj.onCourtEntryClock !== undefined || matchObj.playerBankedQuarterSeconds !== undefined;
-    if (
-      matchObj.playerSecondsPlayed &&
-      (usesStintTracking || Object.keys(matchObj.playerSecondsPlayed).length > 0)
-    ) {
-      secondsPlayed = Math.max(0, Math.floor(matchObj.playerSecondsPlayed[player.id] || 0));
-    } else {
-      secondsPlayed = estimatePlayerSecondsFromEvents(player.id, events, matchObj);
+  if (matchObj) {
+    if (matchObj.playerSecondsPlayed) {
+      for (const aid of aliasIds) {
+        secondsPlayed += Math.max(0, Math.floor(matchObj.playerSecondsPlayed[aid] || 0));
+      }
+    }
+    if (secondsPlayed === 0 && matchObj.playerQuarterSecondsPlayed) {
+      for (const qMap of Object.values(matchObj.playerQuarterSecondsPlayed)) {
+        for (const aid of aliasIds) {
+          secondsPlayed += Math.max(0, Math.floor(qMap?.[aid] || 0));
+        }
+      }
+    }
+    if (secondsPlayed === 0) {
+      secondsPlayed = estimatePlayerSecondsFromEvents(aliasIds, events, matchObj);
     }
   }
 
@@ -305,6 +582,108 @@ export function calculatePlayerStats(
     eval: evalScore,
     secondsPlayed,
   };
+}
+
+export function didPlayerParticipateInMatch(
+  player: Player,
+  match: Match,
+  allPlayers?: Player[],
+  defaultSeason = '2026/2027'
+): boolean {
+  const { aliasIds, resolution } = getAliasIdSetForPlayer(
+    player,
+    match,
+    allPlayers,
+    defaultSeason
+  );
+
+  for (const aid of aliasIds) {
+    if (match.rosterPlayerIds?.includes(aid)) return true;
+    if (match.onCourtPlayerIds?.includes(aid)) return true;
+    if ((match.playerSecondsPlayed?.[aid] || 0) > 0) return true;
+    if (
+      match.playerQuarterSecondsPlayed &&
+      Object.values(match.playerQuarterSecondsPlayed).some((qm) => (qm?.[aid] || 0) > 0)
+    ) {
+      return true;
+    }
+  }
+
+  if (
+    (match.events || []).some(
+      (e) =>
+        eventBelongsToPlayer(e, player, aliasIds, resolution) ||
+        (e.subOutPlayerId && aliasIds.has(e.subOutPlayerId)) ||
+        (e.assistedByPlayerId && aliasIds.has(e.assistedByPlayerId)) ||
+        Boolean(e.onCourtPlayerIds && lineupHasAny(e.onCourtPlayerIds, aliasIds))
+    )
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
+export function resolveRosterForMatch(
+  match: Match,
+  allPlayers: Player[],
+  defaultSeason = '2026/2027'
+): Player[] {
+  const resolution = resolveMatchPlayerAliases(match, allPlayers, defaultSeason);
+  const resolvedMap = new Map<string, Player>();
+
+  for (const p of allPlayers) {
+    const aliasIds = resolution.playerAliasIds.get(p.id) || new Set([p.id]);
+    const isDirect = isPlayerDirectlyInMatch(p.id, match);
+    const hasResolvedOrphan =
+      aliasIds.size > 1 ||
+      Array.from(resolution.orphanNumberToTargetPlayer.values()).some((tp) => tp.id === p.id);
+
+    if (isDirect || hasResolvedOrphan) {
+      resolvedMap.set(p.id, p);
+    }
+  }
+
+  const matchSeason = getMatchSeason(match, defaultSeason);
+
+  // Add synthetic Player cards for orphaned event participants whose jersey number no longer exists in roster
+  for (const [orphanId, meta] of resolution.unresolvedOrphans.entries()) {
+    resolvedMap.set(orphanId, {
+      id: orphanId,
+      teamCategory: match.teamCategory || 'TEAM',
+      season: matchSeason,
+      firstName: '',
+      lastName: meta.name?.trim() || '',
+      number: meta.number,
+      createdAt: 0,
+    });
+  }
+
+  for (const [num, name] of resolution.unresolvedMissingIdNumbers.entries()) {
+    const synthId = `legacy-num-${num}`;
+    if (!resolvedMap.has(synthId)) {
+      resolvedMap.set(synthId, {
+        id: synthId,
+        teamCategory: match.teamCategory || 'TEAM',
+        season: matchSeason,
+        firstName: '',
+        lastName: name?.trim() || '',
+        number: num,
+        createdAt: 0,
+      });
+    }
+  }
+
+  if (resolvedMap.size > 0) {
+    return Array.from(resolvedMap.values()).sort((a, b) => a.number - b.number);
+  }
+
+  // Fallback for matches with 0 recorded events / empty rosterPlayerIds
+  const seasonRoster = allPlayers.filter(
+    (p) => getPlayerSeason(p, defaultSeason) === matchSeason
+  );
+  const fallback = seasonRoster.length > 0 ? seasonRoster : allPlayers;
+  return [...fallback].sort((a, b) => a.number - b.number);
 }
 
 export function calculateTeamStats(playerStats: PlayerMatchStats[]): TeamMatchStats {
@@ -461,11 +840,10 @@ export function recalculateMatchScores(
   };
 }
 
-
-
 export function calculateSeasonAverages(
   players: Player[],
-  matches: Match[]
+  matches: Match[],
+  defaultSeason = '2026/2027'
 ): PlayerCareerAverages[] {
   return players
     .map((player) => {
@@ -485,16 +863,9 @@ export function calculateSeasonAverages(
       let totalSecondsPlayed = 0;
 
       for (const m of matches) {
-        // Did player participate?
-        const isRostered = m.rosterPlayerIds?.includes(player.id);
-        const hasEvents = m.events.some(
-          (e) => e.playerId === player.id || e.subOutPlayerId === player.id
-        );
-        const hasSeconds = (m.playerSecondsPlayed?.[player.id] || 0) > 0;
-
-        if (isRostered || hasEvents || hasSeconds) {
+        if (didPlayerParticipateInMatch(player, m, players, defaultSeason)) {
           gamesPlayed++;
-          const pStats = calculatePlayerStats(player, m.events, m);
+          const pStats = calculatePlayerStats(player, m.events, m, players, defaultSeason);
           totalPts += pStats.pts;
           totalPlusMinus += pStats.plusMinus;
           totalReb += pStats.totReb;
@@ -549,3 +920,241 @@ export function calculateSeasonAverages(
     })
     .sort((a, b) => b.ppg - a.ppg || b.totalPts - a.totalPts);
 }
+
+export function countMatchesWithOrphanedStats(
+  matches: Match[],
+  players: Player[],
+  defaultSeason = '2026/2027'
+): number {
+  let count = 0;
+  for (const m of matches) {
+    const resolution = resolveMatchPlayerAliases(m, players, defaultSeason);
+    if (
+      resolution.orphanIdToTargetPlayer.size > 0 ||
+      resolution.orphanNumberToTargetPlayer.size > 0
+    ) {
+      count++;
+    }
+  }
+  return count;
+}
+
+function remapFlatSecondsMap(
+  rec: Record<string, number> | undefined,
+  idRemap: Map<string, string>,
+  sumValues: boolean
+): Record<string, number> | undefined {
+  if (!rec) return undefined;
+  const out: Record<string, number> = {};
+  for (const [k, v] of Object.entries(rec)) {
+    const nextK = idRemap.get(k) || k;
+    if (sumValues && out[nextK] !== undefined) {
+      out[nextK] += v;
+    } else {
+      out[nextK] = v;
+    }
+  }
+  return out;
+}
+
+function remapQuarterSecondsMap(
+  rec: Record<number, Record<string, number>> | undefined,
+  idRemap: Map<string, string>
+): Record<number, Record<string, number>> | undefined {
+  if (!rec) return undefined;
+  const out: Record<number, Record<string, number>> = {};
+  for (const [qStr, qMap] of Object.entries(rec)) {
+    const qNum = Number(qStr);
+    const remapped = remapFlatSecondsMap(qMap, idRemap, true);
+    if (remapped) out[qNum] = remapped;
+  }
+  return out;
+}
+
+export function rebuildMatchPlayerLinksAndStats(
+  matches: Match[],
+  players: Player[],
+  targetSeason = 'all',
+  defaultSeason = '2026/2027'
+): {
+  updatedMatches: Match[];
+  targetMatchesCount: number;
+  repairedMatchesCount: number;
+  relinkedEventsCount: number;
+  repairedTimeCount: number;
+} {
+  let targetMatchesCount = 0;
+  let repairedMatchesCount = 0;
+  let relinkedEventsCount = 0;
+  let repairedTimeCount = 0;
+
+  const updatedMatches = matches.map((m) => {
+    const matchSeason = getMatchSeason(m, defaultSeason);
+    if (targetSeason !== 'all' && matchSeason !== targetSeason) {
+      return m;
+    }
+    targetMatchesCount++;
+
+    const resolution = resolveMatchPlayerAliases(m, players, defaultSeason);
+    const idRemap = new Map<string, string>();
+    for (const [orphanId, targetPlayer] of resolution.orphanIdToTargetPlayer.entries()) {
+      idRemap.set(orphanId, targetPlayer.id);
+    }
+
+    let matchRelinkedEvents = 0;
+    let matchChanged = false;
+
+    const nextEvents = (m.events || []).map((e) => {
+      let nextPlayerId = e.playerId;
+      let nextSubOutId = e.subOutPlayerId;
+      let nextAssistId = e.assistedByPlayerId;
+      let nextOnCourt = e.onCourtPlayerIds;
+
+      if (nextPlayerId && idRemap.has(nextPlayerId)) {
+        nextPlayerId = idRemap.get(nextPlayerId);
+        matchRelinkedEvents++;
+      } else if (
+        e.team === 'our' &&
+        !nextPlayerId &&
+        e.playerNumber !== undefined &&
+        resolution.orphanNumberToTargetPlayer.has(e.playerNumber)
+      ) {
+        nextPlayerId = resolution.orphanNumberToTargetPlayer.get(e.playerNumber)!.id;
+        matchRelinkedEvents++;
+      }
+
+      if (nextSubOutId && idRemap.has(nextSubOutId)) {
+        nextSubOutId = idRemap.get(nextSubOutId);
+        matchRelinkedEvents++;
+      }
+
+      if (nextAssistId && idRemap.has(nextAssistId)) {
+        nextAssistId = idRemap.get(nextAssistId);
+      }
+
+      if (Array.isArray(e.onCourtPlayerIds) && e.onCourtPlayerIds.some((id) => idRemap.has(id))) {
+        nextOnCourt = Array.from(new Set(e.onCourtPlayerIds.map((id) => idRemap.get(id) || id)));
+      }
+
+      if (
+        nextPlayerId !== e.playerId ||
+        nextSubOutId !== e.subOutPlayerId ||
+        nextAssistId !== e.assistedByPlayerId ||
+        nextOnCourt !== e.onCourtPlayerIds
+      ) {
+        matchChanged = true;
+        return {
+          ...e,
+          playerId: nextPlayerId,
+          subOutPlayerId: nextSubOutId,
+          assistedByPlayerId: nextAssistId,
+          onCourtPlayerIds: nextOnCourt,
+        };
+      }
+      return e;
+    });
+
+    const participantIds = new Set<string>(
+      (m.rosterPlayerIds || []).map((id) => idRemap.get(id) || id)
+    );
+    const nextOnCourtIds = Array.from(
+      new Set((m.onCourtPlayerIds || []).map((id) => idRemap.get(id) || id))
+    );
+    nextOnCourtIds.forEach((id) => participantIds.add(id));
+
+    for (const e of nextEvents) {
+      if (e.team === 'our' && e.playerId) participantIds.add(e.playerId);
+      if (e.subOutPlayerId) participantIds.add(e.subOutPlayerId);
+      e.onCourtPlayerIds?.forEach((id) => participantIds.add(id));
+    }
+
+    const nextSecondsPlayed = {
+      ...(remapFlatSecondsMap(m.playerSecondsPlayed, idRemap, true) || {}),
+    };
+    const nextQuarterSeconds: Record<number, Record<string, number>> = {
+      ...(remapQuarterSecondsMap(m.playerQuarterSecondsPlayed, idRemap) || {}),
+    };
+    const nextBankedSeconds = remapQuarterSecondsMap(m.playerBankedQuarterSeconds, idRemap);
+    const nextEntryClock = remapFlatSecondsMap(m.onCourtEntryClock, idRemap, false);
+
+    if (idRemap.size > 0) {
+      matchChanged = true;
+    }
+
+    // Backfill playing time from events if a participant has 0 seconds recorded
+    const tempMatch: Match = {
+      ...m,
+      rosterPlayerIds: Array.from(participantIds),
+      onCourtPlayerIds: nextOnCourtIds,
+      events: nextEvents,
+      playerSecondsPlayed: nextSecondsPlayed,
+      playerQuarterSecondsPlayed: nextQuarterSeconds,
+    };
+
+    for (const pid of participantIds) {
+      const existingSec = nextSecondsPlayed[pid] || 0;
+      let existingQSecSum = 0;
+      for (const qMap of Object.values(nextQuarterSeconds)) {
+        existingQSecSum += qMap?.[pid] || 0;
+      }
+
+      if (existingSec === 0 || existingQSecSum === 0) {
+        const estimatedQ = estimatePlayerQuarterSecondsFromEvents(pid, nextEvents, tempMatch);
+        const estSum = Object.values(estimatedQ).reduce((s, v) => s + v, 0);
+        if (estSum > 0) {
+          if (existingQSecSum === 0) {
+            for (const [qStr, sec] of Object.entries(estimatedQ)) {
+              const qNum = Number(qStr);
+              if (sec > 0) {
+                nextQuarterSeconds[qNum] = { ...(nextQuarterSeconds[qNum] || {}), [pid]: sec };
+              }
+            }
+            matchChanged = true;
+          }
+          if (existingSec === 0) {
+            nextSecondsPlayed[pid] = estSum;
+            repairedTimeCount++;
+            matchChanged = true;
+          }
+        } else if (existingSec > 0 && existingQSecSum === 0 && (m.currentQuarter || 1) === 1) {
+          nextQuarterSeconds[1] = { ...(nextQuarterSeconds[1] || {}), [pid]: existingSec };
+          matchChanged = true;
+        }
+      }
+    }
+
+    const nextRosterIds = Array.from(participantIds);
+    if (
+      nextRosterIds.length !== (m.rosterPlayerIds || []).length ||
+      nextRosterIds.some((id, i) => (m.rosterPlayerIds || [])[i] !== id)
+    ) {
+      matchChanged = true;
+    }
+
+    if (!matchChanged) return m;
+
+    repairedMatchesCount++;
+    relinkedEventsCount += matchRelinkedEvents;
+
+    return {
+      ...m,
+      rosterPlayerIds: nextRosterIds,
+      onCourtPlayerIds: nextOnCourtIds,
+      playerSecondsPlayed: nextSecondsPlayed,
+      playerQuarterSecondsPlayed: nextQuarterSeconds,
+      ...(nextBankedSeconds ? { playerBankedQuarterSeconds: nextBankedSeconds } : {}),
+      ...(nextEntryClock ? { onCourtEntryClock: nextEntryClock } : {}),
+      events: nextEvents,
+      updatedAt: Date.now(),
+    };
+  });
+
+  return {
+    updatedMatches,
+    targetMatchesCount,
+    repairedMatchesCount,
+    relinkedEventsCount,
+    repairedTimeCount,
+  };
+}
+

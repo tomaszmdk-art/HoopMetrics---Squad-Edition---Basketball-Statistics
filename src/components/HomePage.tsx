@@ -1,5 +1,5 @@
 import React, { useState, useMemo } from 'react';
-import { ClubProfile, Match, Player, TeamCategory, DEFAULT_SEASONS, getMatchSeason } from '../types/basketball';
+import { ClubProfile, Match, Player, TeamCategory, DEFAULT_SEASONS, getMatchSeason, getPlayerSeason } from '../types/basketball';
 import {
   Trophy,
   Users,
@@ -38,6 +38,7 @@ import { PlayByPlayModal } from './PlayByPlayModal';
 import { ResumeMatchConfirmModal } from './ResumeMatchConfirmModal';
 import { exportMatchPdf } from '../services/exportPdf';
 import { getPlayerFullName, resolveEventPlayerLabel } from '../services/playerDisplay';
+import { resolveRosterForMatch } from '../services/statsCalculator';
 import { useBackHandler } from '../services/navigationHistory';
 
 interface HomePageProps {
@@ -98,12 +99,7 @@ export const HomePage: React.FC<HomePageProps> = ({
   const [includePersonalData, setIncludePersonalData] = useState<boolean>(false);
 
   const getRosterForMatch = (match: Match): Player[] => {
-    const matched = players.filter(
-      (p) =>
-        match.rosterPlayerIds?.includes(p.id) ||
-        match.events?.some((e) => e.playerId === p.id)
-    );
-    return matched.length > 0 ? matched : players;
+    return resolveRosterForMatch(match, players, clubProfile?.season);
   };
 
   const clubName = clubProfile?.name || 'Moja Drużyna Koszykarska';
@@ -112,7 +108,23 @@ export const HomePage: React.FC<HomePageProps> = ({
   const league = clubProfile?.leagueName || 'Rozgrywki Koszykarskie';
 
   const teamMatches = matches;
-  const teamPlayers = players;
+  const targetRosterSeason = selectedSeason !== 'all' ? selectedSeason : season;
+  const teamPlayers = useMemo(() => {
+    const inTargetSeason = players.filter(
+      (p) => getPlayerSeason(p, season) === targetRosterSeason
+    );
+    if (inTargetSeason.length > 0) return inTargetSeason;
+    return selectedSeason === 'all' ? players : [];
+  }, [players, season, targetRosterSeason, selectedSeason]);
+
+  const hasDuplicateNumbersInPreview = useMemo(() => {
+    const seen = new Set<number>();
+    for (const p of teamPlayers) {
+      if (seen.has(Number(p.number))) return true;
+      seen.add(Number(p.number));
+    }
+    return false;
+  }, [teamPlayers]);
 
   // Extract available seasons
   const availableSeasons = useMemo(() => {
@@ -197,7 +209,12 @@ export const HomePage: React.FC<HomePageProps> = ({
                 const actorLabel =
                   lastEvt.team === 'our'
                     ? lastEvt.playerId || lastEvt.playerNumber !== undefined
-                      ? resolveEventPlayerLabel(lastEvt, players, true)
+                      ? resolveEventPlayerLabel(
+                          lastEvt,
+                          players,
+                          true,
+                          getMatchSeason(activeMatch, clubProfile?.season)
+                        )
                       : clubProfile?.shortName || clubName
                     : activeMatch.opponent;
                 return (
@@ -742,7 +759,9 @@ export const HomePage: React.FC<HomePageProps> = ({
             <div className="space-y-1.5 max-h-[360px] overflow-y-auto pr-1">
               {teamPlayers.length === 0 ? (
                 <div className="text-center py-6 text-xs text-slate-500">
-                  Brak zawodników w składzie drużyny.
+                  {selectedSeason === 'all'
+                    ? 'Brak zawodników w składzie drużyny.'
+                    : `Brak zawodników w sezonie ${selectedSeason}.`}
                 </div>
               ) : (
                 teamPlayers.map((player) => (
@@ -750,15 +769,20 @@ export const HomePage: React.FC<HomePageProps> = ({
                     key={player.id}
                     className="flex items-center justify-between p-2 rounded-xl bg-slate-950/60 border border-slate-800/80 text-xs"
                   >
-                    <div className="flex items-center gap-2.5">
-                      <span className="w-6 h-6 rounded-lg bg-amber-500/20 text-amber-400 font-mono font-black flex items-center justify-center text-[11px] border border-amber-500/30">
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <span className="w-6 h-6 rounded-lg bg-amber-500/20 text-amber-400 font-mono font-black flex items-center justify-center text-[11px] border border-amber-500/30 shrink-0">
                         {player.number}
                       </span>
-                      <span className="font-bold text-slate-200">
+                      <span className="font-bold text-slate-200 truncate">
                         {getPlayerFullName(player)}
                       </span>
+                      {(hasDuplicateNumbersInPreview || selectedSeason !== 'all') && (
+                        <span className="text-[10px] px-1.5 py-0.2 rounded bg-slate-800 text-amber-300/90 border border-slate-700 font-mono shrink-0">
+                          {getPlayerSeason(player, season)}
+                        </span>
+                      )}
                     </div>
-                    <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-400 font-semibold uppercase">
+                    <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-400 font-semibold uppercase shrink-0 ml-2">
                       {player.position || t('box.player')}
                     </span>
                   </div>
@@ -879,7 +903,7 @@ export const HomePage: React.FC<HomePageProps> = ({
           isOpen={true}
           onClose={() => setViewingPlayByPlay(null)}
           match={viewingPlayByPlay}
-          rosterPlayers={players}
+          rosterPlayers={getRosterForMatch(viewingPlayByPlay)}
           onDeleteEvent={readOnly ? undefined : () => {}}
           defaultIncludePersonalData={includePersonalData}
           onChangeIncludePersonalData={setIncludePersonalData}

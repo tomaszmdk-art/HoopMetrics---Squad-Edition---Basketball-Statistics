@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useLayoutEffect, useRef, useCallback } from 'react';
-import { AppSettings, ClubProfile, Match, Player } from './types/basketball';
+import { AppSettings, ClubProfile, Match, Player, getPlayerSeason } from './types/basketball';
 
 import { Navbar } from './components/Navbar';
 import { HomePage } from './components/HomePage';
@@ -60,6 +60,10 @@ import {
   mergeServerPlayersWithLocal,
 } from './services/playerDisplay';
 import {
+  rebuildMatchPlayerLinksAndStats,
+  resolveRosterForMatch,
+} from './services/statsCalculator';
+import {
   Trophy,
   Users,
   PlusCircle,
@@ -98,7 +102,7 @@ function buildPlayersFingerprint(list: Player[]): string {
   return `${list.length}:${list
     .map(
       (p) =>
-        `${p.id}-${p.number}-${p.firstName || ''}-${p.lastName || ''}-${p.position || ''}-${p.notes || ''}-${p.photo ? p.photo.length : '0'}`
+        `${p.id}-${p.number}-${p.season || ''}-${p.firstName || ''}-${p.lastName || ''}-${p.position || ''}-${p.notes || ''}-${p.photo ? p.photo.length : '0'}`
     )
     .join(',')}`;
 }
@@ -525,7 +529,11 @@ export default function App() {
 
       // 2. Players (merge server jersey numbers with local names & photos)
       if (Array.isArray(serverData.players)) {
-        const mergedPlayers = mergeServerPlayersWithLocal(serverData.players, playersRef.current);
+        const mergedPlayers = mergeServerPlayersWithLocal(
+          serverData.players,
+          playersRef.current,
+          serverData.clubProfile?.season || clubProfileRef.current?.season
+        );
         const playersFp = buildPlayersFingerprint(mergedPlayers);
         if (playersFp !== syncFingerprintsRef.current.players) {
           syncFingerprintsRef.current.players = playersFp;
@@ -767,13 +775,23 @@ export default function App() {
           }
 
           if (Array.isArray(serverData.players)) {
+            const seasonHint =
+              serverData.clubProfile?.season || finalClub?.season || loadedClub?.season;
             if (!isCoachActive) {
-              finalPlayers = mergeServerPlayersWithLocal(serverData.players, loadedPlayers);
+              finalPlayers = mergeServerPlayersWithLocal(
+                serverData.players,
+                loadedPlayers,
+                seasonHint
+              );
               if (finalPlayers.length > 0 || loadedPlayers.length > 0) {
                 await replacePlayersInRoom(finalPlayers).catch(() => {});
               }
             } else if (loadedPlayers.length === 0 && serverData.players.length > 0) {
-              finalPlayers = mergeServerPlayersWithLocal(serverData.players, loadedPlayers);
+              finalPlayers = mergeServerPlayersWithLocal(
+                serverData.players,
+                loadedPlayers,
+                seasonHint
+              );
               await replacePlayersInRoom(finalPlayers).catch(() => {});
             }
           }
@@ -1183,18 +1201,77 @@ export default function App() {
     }
   };
 
+  // Rebuild/relink match player links & playing time from saved matches
+  const handleRebuildSeasonStats = async (targetSeason: string) => {
+    const res = rebuildMatchPlayerLinksAndStats(
+      matches,
+      playersRef.current,
+      targetSeason,
+      clubProfileRef.current?.season
+    );
+
+    if (res.repairedMatchesCount > 0) {
+      const changedMatches = res.updatedMatches.filter((m, idx) => m !== matches[idx]);
+      lastLocalWriteAtRef.current = Date.now();
+      if (changedMatches.length > 0) {
+        await saveMatchesBulk(changedMatches);
+      }
+      setMatches(res.updatedMatches);
+      syncFingerprintsRef.current.matches = `${res.updatedMatches.length}:${res.updatedMatches
+        .map(
+          (m) =>
+            `${m.id}-${m.updatedAt || 0}-${m.ourScore}-${m.opponentScore}-${m.status}-${m.events?.length || 0}`
+        )
+        .join(',')}`;
+
+      const currentActive = activeMatchRef.current || activeMatch;
+      const updatedActive = currentActive
+        ? res.updatedMatches.find((m) => m.id === currentActive.id && m.status === 'live')
+        : res.updatedMatches.find((m) => m.status === 'live');
+      if (updatedActive || currentActive) {
+        activeMatchRef.current = updatedActive;
+        setActiveMatch(updatedActive);
+        syncFingerprintsRef.current.activeMatch = buildActiveMatchFingerprint(updatedActive);
+      }
+
+      if (!isReadOnlyViewer && roomId && coachToken) {
+        await pushRoomStateImmediate(roomId, coachToken, {
+          matches: res.updatedMatches,
+          players: playersRef.current,
+          activeMatchId: updatedActive?.id || null,
+          clubProfile: clubProfileRef.current,
+        });
+      }
+    }
+
+    return {
+      targetMatchesCount: res.targetMatchesCount,
+      repairedMatchesCount: res.repairedMatchesCount,
+      relinkedEventsCount: res.relinkedEventsCount,
+      repairedTimeCount: res.repairedTimeCount,
+    };
+  };
+
   // Save Player handler (coach syncs jersey numbers to server; parent/spectator saves strictly locally)
   const handleSavePlayer = async (player: Player) => {
     const currentList = playersRef.current;
     const category = player.teamCategory || 'TEAM';
+    const defaultSeason = clubProfileRef.current?.season || '2026/2027';
+    const targetSeason = getPlayerSeason(player, defaultSeason);
     const existingById = currentList.find((p) => p.id === player.id);
     const existingByNumber = !existingById
       ? currentList.find(
-          (p) => Number(p.number) === Number(player.number) && (p.teamCategory || 'TEAM') === category
+          (p) =>
+            Number(p.number) === Number(player.number) &&
+            (p.teamCategory || 'TEAM') === category &&
+            getPlayerSeason(p, defaultSeason) === targetSeason
         ) ||
         (isReadOnlyViewer
           ? currentList.find(
-              (p) => !p.id.startsWith('local-') && Number(p.number) === Number(player.number)
+              (p) =>
+                !p.id.startsWith('local-') &&
+                Number(p.number) === Number(player.number) &&
+                getPlayerSeason(p, defaultSeason) === targetSeason
             )
           : undefined)
       : undefined;
@@ -1205,6 +1282,10 @@ export default function App() {
         ...existingByNumber,
         ...player,
         id: existingByNumber.id,
+        season:
+          player.season?.trim() ||
+          existingByNumber.season?.trim() ||
+          defaultSeason,
         teamCategory:
           isReadOnlyViewer && !existingByNumber.id.startsWith('local-')
             ? existingByNumber.teamCategory || category
@@ -1215,17 +1296,27 @@ export default function App() {
       const safeId = player.id.startsWith('local-')
         ? player.id
         : `local-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-      normalized = { ...player, id: safeId, teamCategory: category };
+      normalized = {
+        ...player,
+        id: safeId,
+        season: targetSeason,
+        teamCategory: category,
+      };
     } else if (isReadOnlyViewer && existingById && !existingById.id.startsWith('local-')) {
       normalized = {
         ...existingById,
         ...player,
         id: existingById.id,
         number: existingById.number,
+        season: existingById.season?.trim() || targetSeason,
         teamCategory: existingById.teamCategory || category,
       };
     } else {
-      normalized = { ...player, teamCategory: category };
+      normalized = {
+        ...player,
+        season: targetSeason,
+        teamCategory: category,
+      };
     }
 
     lastLocalWriteAtRef.current = Date.now();
@@ -1257,22 +1348,34 @@ export default function App() {
   // Bulk upsert players (coach syncs jersey numbers; parent/spectator keeps everything strictly local)
   const handleSavePlayersBulk = async (incomingPlayers: Player[]) => {
     const currentList = playersRef.current;
+    const defaultSeason = clubProfileRef.current?.season || '2026/2027';
     const mergedMap = new Map<string, Player>();
     currentList.forEach((p) => mergedMap.set(p.id, p));
 
     for (const incoming of incomingPlayers) {
       const category = incoming.teamCategory || 'TEAM';
       const incomingNum = Number(incoming.number);
+      const incomingSeason = getPlayerSeason(incoming, defaultSeason);
       const byId = mergedMap.get(incoming.id);
       const existingValues = Array.from(mergedMap.values());
       const byNumber = !byId
         ? existingValues.find(
-            (p) => Number(p.number) === incomingNum && (p.teamCategory || 'TEAM') === category
+            (p) =>
+              Number(p.number) === incomingNum &&
+              (p.teamCategory || 'TEAM') === category &&
+              getPlayerSeason(p, defaultSeason) === incomingSeason
           ) ||
           existingValues.find(
-            (p) => !p.id.startsWith('local-') && Number(p.number) === incomingNum
+            (p) =>
+              !p.id.startsWith('local-') &&
+              Number(p.number) === incomingNum &&
+              getPlayerSeason(p, defaultSeason) === incomingSeason
           ) ||
-          existingValues.find((p) => Number(p.number) === incomingNum)
+          existingValues.find(
+            (p) =>
+              Number(p.number) === incomingNum &&
+              getPlayerSeason(p, defaultSeason) === incomingSeason
+          )
         : undefined;
 
       if (byId) {
@@ -1283,6 +1386,7 @@ export default function App() {
           ...incoming,
           id: byId.id,
           number: keepNumber,
+          season: incoming.season?.trim() || byId.season?.trim() || defaultSeason,
           teamCategory: byId.teamCategory || category,
         });
       } else if (byNumber) {
@@ -1291,6 +1395,7 @@ export default function App() {
           ...incoming,
           id: byNumber.id,
           number: byNumber.number,
+          season: incoming.season?.trim() || byNumber.season?.trim() || defaultSeason,
           teamCategory: byNumber.teamCategory || category,
         });
       } else {
@@ -1302,6 +1407,7 @@ export default function App() {
         mergedMap.set(nextId, {
           ...incoming,
           id: nextId,
+          season: incomingSeason,
           teamCategory: category,
           createdAt: incoming.createdAt || Date.now(),
         });
@@ -1519,9 +1625,7 @@ export default function App() {
   }
 
   const activeRosterPlayers = activeMatch
-    ? activeMatch.rosterPlayerIds?.length
-      ? players.filter((p) => activeMatch.rosterPlayerIds.includes(p.id))
-      : players
+    ? resolveRosterForMatch(activeMatch, players, clubProfile.season)
     : players;
 
   return (
@@ -1841,6 +1945,7 @@ export default function App() {
               clubProfile={clubProfile}
               onResumeMatch={!isReadOnlyViewer ? handleResumeMatch : undefined}
               onDeleteMatch={!isReadOnlyViewer ? handleDeleteMatch : undefined}
+              onRebuildStats={handleRebuildSeasonStats}
               readOnly={isReadOnlyViewer}
               onGoToLive={() => navigateToTab('live')}
               onGoToRoster={() => navigateToTab('roster')}
