@@ -391,6 +391,32 @@ function drawMatchChartsSection(
     }
   };
 
+  const drawQuarterBackgrounds = (cardStartX: number) => {
+    for (let qi = 0; qi < series.quarterStarts.length; qi++) {
+      const qs = series.quarterStarts[qi];
+      const nextIdx =
+        qi + 1 < series.quarterStarts.length ? series.quarterStarts[qi + 1].index : totalActions;
+      const x1 = toX(qs.index, cardStartX);
+      const x2 = toX(nextIdx, cardStartX);
+      const bandW = x2 - x1;
+      if (bandW <= 0) continue;
+
+      if (qs.quarter % 2 === 1) {
+        // Odd quarters (Q1, Q3, OT): very pale green
+        doc.setFillColor(242, 253, 244);
+      } else {
+        // Even quarters (Q2, Q4): very pale red
+        doc.setFillColor(255, 245, 245);
+      }
+      doc.rect(x1, plotTop, bandW, plotH, 'F');
+    }
+
+    // Crisp plot outer border
+    doc.setDrawColor(226, 232, 240);
+    doc.setLineWidth(0.15);
+    doc.rect(cardStartX + padLeft, plotTop, plotW, plotH, 'D');
+  };
+
   const drawQuarterDividers = (cardStartX: number) => {
     doc.setFont(fontName, 'bold');
     doc.setFontSize(5.4);
@@ -504,6 +530,8 @@ function drawMatchChartsSection(
     const yMax = Math.max(yStep, Math.ceil(rawMaxScore / yStep) * yStep);
     const toScoreY = (score: number) => plotBottom - (score / yMax) * plotH;
 
+    drawQuarterBackgrounds(leftX);
+
     // Horizontal grid & Y labels
     doc.setFont(fontName, 'normal');
     doc.setFontSize(5.5);
@@ -613,19 +641,7 @@ function drawMatchChartsSection(
     const toDiffY = (diff: number) => plotTop + ((diffMax - diff) / diffSpan) * plotH;
     const yZero = toDiffY(0);
 
-    // Horizontal grid & Y labels
-    doc.setFont(fontName, 'normal');
-    doc.setFontSize(5.5);
-    for (let v = diffMin; v <= diffMax; v += diffStep) {
-      const gy = toDiffY(v);
-      doc.setDrawColor(v === 0 ? 100 : 226, v === 0 ? 116 : 232, v === 0 ? 139 : 240);
-      doc.setLineWidth(v === 0 ? 0.3 : 0.15);
-      doc.line(rightX + padLeft, gy, rightX + padLeft + plotW, gy);
-      doc.setTextColor(v > 0 ? 5 : v < 0 ? 225 : 71, v > 0 ? 150 : v < 0 ? 29 : 85, v > 0 ? 105 : v < 0 ? 72 : 105);
-      doc.text(v > 0 ? `+${v}` : `${v}`, rightX + padLeft - 1.5, gy + 1.1, { align: 'right' });
-    }
-
-    drawQuarterDividers(rightX);
+    drawQuarterBackgrounds(rightX);
 
     // Shaded positive (emerald) and negative (rose) area polygons relative to yZero
     for (let i = 1; i < series.points.length; i++) {
@@ -664,6 +680,20 @@ function drawMatchChartsSection(
         }
       }
     }
+
+    // Horizontal grid & Y labels
+    doc.setFont(fontName, 'normal');
+    doc.setFontSize(5.5);
+    for (let v = diffMin; v <= diffMax; v += diffStep) {
+      const gy = toDiffY(v);
+      doc.setDrawColor(v === 0 ? 100 : 226, v === 0 ? 116 : 232, v === 0 ? 139 : 240);
+      doc.setLineWidth(v === 0 ? 0.3 : 0.15);
+      doc.line(rightX + padLeft, gy, rightX + padLeft + plotW, gy);
+      doc.setTextColor(v > 0 ? 5 : v < 0 ? 225 : 71, v > 0 ? 150 : v < 0 ? 29 : 85, v > 0 ? 105 : v < 0 ? 72 : 105);
+      doc.text(v > 0 ? `+${v}` : `${v}`, rightX + padLeft - 1.5, gy + 1.1, { align: 'right' });
+    }
+
+    drawQuarterDividers(rightX);
 
     // Re-draw crisp zero baseline on top of fills
     doc.setDrawColor(100, 116, 139);
