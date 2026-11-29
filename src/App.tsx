@@ -1165,6 +1165,9 @@ export default function App() {
     lastLocalWriteAtRef.current = Date.now();
     playersRef.current = updatedPlayers;
     syncFingerprintsRef.current.players = buildPlayersFingerprint(updatedPlayers);
+    syncFingerprintsRef.current.matches = `${updatedMatches.length}:${updatedMatches
+      .map((m) => `${m.id}-${m.updatedAt || 0}-${m.ourScore}-${m.opponentScore}-${m.status}-${m.events?.length || 0}`)
+      .join(',')}`;
     setMatches(updatedMatches);
     setPlayers(updatedPlayers);
     if (updatedClub) {
@@ -1173,7 +1176,8 @@ export default function App() {
       setClubProfile(updatedClub);
     }
     const live = updatedMatches.find((m) => m.status === 'live');
-    if (live) {
+    syncFingerprintsRef.current.activeMatch = buildActiveMatchFingerprint(live);
+    if (live || !isReadOnlyViewer) {
       setActiveMatch(live);
       activeMatchRef.current = live;
     }
@@ -1185,7 +1189,14 @@ export default function App() {
     const category = player.teamCategory || 'TEAM';
     const existingById = currentList.find((p) => p.id === player.id);
     const existingByNumber = !existingById
-      ? currentList.find((p) => p.number === player.number && (p.teamCategory || 'TEAM') === category)
+      ? currentList.find(
+          (p) => Number(p.number) === Number(player.number) && (p.teamCategory || 'TEAM') === category
+        ) ||
+        (isReadOnlyViewer
+          ? currentList.find(
+              (p) => !p.id.startsWith('local-') && Number(p.number) === Number(player.number)
+            )
+          : undefined)
       : undefined;
 
     let normalized: Player;
@@ -1194,7 +1205,10 @@ export default function App() {
         ...existingByNumber,
         ...player,
         id: existingByNumber.id,
-        teamCategory: category,
+        teamCategory:
+          isReadOnlyViewer && !existingByNumber.id.startsWith('local-')
+            ? existingByNumber.teamCategory || category
+            : category,
         createdAt: existingByNumber.createdAt || player.createdAt || Date.now(),
       };
     } else if (isReadOnlyViewer && !existingById) {
@@ -1248,16 +1262,22 @@ export default function App() {
 
     for (const incoming of incomingPlayers) {
       const category = incoming.teamCategory || 'TEAM';
+      const incomingNum = Number(incoming.number);
       const byId = mergedMap.get(incoming.id);
+      const existingValues = Array.from(mergedMap.values());
       const byNumber = !byId
-        ? Array.from(mergedMap.values()).find(
-            (p) => p.number === incoming.number && (p.teamCategory || 'TEAM') === category
-          )
+        ? existingValues.find(
+            (p) => Number(p.number) === incomingNum && (p.teamCategory || 'TEAM') === category
+          ) ||
+          existingValues.find(
+            (p) => !p.id.startsWith('local-') && Number(p.number) === incomingNum
+          ) ||
+          existingValues.find((p) => Number(p.number) === incomingNum)
         : undefined;
 
       if (byId) {
         const keepNumber =
-          isReadOnlyViewer && !byId.id.startsWith('local-') ? byId.number : incoming.number;
+          isReadOnlyViewer && !byId.id.startsWith('local-') ? byId.number : incomingNum;
         mergedMap.set(byId.id, {
           ...byId,
           ...incoming,

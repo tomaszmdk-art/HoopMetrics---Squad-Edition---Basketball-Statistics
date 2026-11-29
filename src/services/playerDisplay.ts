@@ -128,41 +128,94 @@ export const mergeServerPlayersWithLocal = (
   localPlayers: Player[] = []
 ): Player[] => {
   const matchedLocalIds = new Set<string>();
+  const serverIdSet = new Set(serverPlayers.map((sp) => sp.id));
+  const serverNumberCounts = new Map<number, number>();
+  for (const sp of serverPlayers) {
+    const num = Number(sp.number);
+    serverNumberCounts.set(num, (serverNumberCounts.get(num) || 0) + 1);
+  }
+
+  const pickStr = (a?: string, b?: string, c?: string): string => {
+    if (a?.trim()) return a;
+    if (b?.trim()) return b;
+    if (c?.trim()) return c;
+    return '';
+  };
+
+  const pickOpt = (a?: string, b?: string, c?: string): string | undefined => {
+    if (a?.trim()) return a;
+    if (b?.trim()) return b;
+    if (c?.trim()) return c;
+    return undefined;
+  };
 
   const mergedServer = serverPlayers.map((sp) => {
     const spCategory = sp.teamCategory || 'TEAM';
-    const localMatch =
-      localPlayers.find((lp) => lp.id === sp.id) ||
-      localPlayers.find(
-        (lp) => lp.number === sp.number && (lp.teamCategory || 'TEAM') === spCategory
-      );
+    const spNum = Number(sp.number);
+    const hasUniqueNumberOnServer = (serverNumberCounts.get(spNum) || 0) <= 1;
 
-    if (!localMatch) {
-      return {
-        ...sp,
-        firstName: sp.firstName || '',
-        lastName: sp.lastName || '',
-      };
+    const byId = localPlayers.find((lp) => lp.id === sp.id);
+    if (byId) {
+      matchedLocalIds.add(byId.id);
     }
 
-    matchedLocalIds.add(localMatch.id);
+    const sameCatCandidates = localPlayers.filter(
+      (lp) =>
+        !matchedLocalIds.has(lp.id) &&
+        Number(lp.number) === spNum &&
+        (lp.teamCategory || 'TEAM') === spCategory &&
+        !serverIdSet.has(lp.id)
+    );
+    const crossCatCandidates = hasUniqueNumberOnServer
+      ? localPlayers.filter(
+          (lp) =>
+            !matchedLocalIds.has(lp.id) &&
+            Number(lp.number) === spNum &&
+            !serverIdSet.has(lp.id)
+        )
+      : [];
+
+    const numberCandidates =
+      sameCatCandidates.length > 0 ? sameCatCandidates : crossCatCandidates;
+    const numberWithPii = numberCandidates.find((lp) => hasPersonalData(lp));
+    const bestByNumber = numberWithPii || numberCandidates[0];
+
+    // If the ID-matched record is blank locally, promote the imported/local number match that has PII
+    const primaryLocal =
+      byId && hasPersonalData(byId) ? byId : bestByNumber || byId;
+    const secondaryLocal =
+      primaryLocal && byId && primaryLocal.id !== byId.id ? byId : bestByNumber;
+
+    if (primaryLocal) matchedLocalIds.add(primaryLocal.id);
+    if (secondaryLocal) matchedLocalIds.add(secondaryLocal.id);
+
     localPlayers.forEach((lp) => {
       if (
         lp.id.startsWith('local-') &&
-        lp.number === sp.number &&
-        (lp.teamCategory || 'TEAM') === spCategory
+        Number(lp.number) === spNum &&
+        ((lp.teamCategory || 'TEAM') === spCategory || hasUniqueNumberOnServer)
       ) {
         matchedLocalIds.add(lp.id);
       }
     });
 
+    if (!primaryLocal && !secondaryLocal) {
+      return {
+        ...sp,
+        number: spNum,
+        firstName: sp.firstName || '',
+        lastName: sp.lastName || '',
+      };
+    }
+
     return {
       ...sp,
-      firstName: sp.firstName?.trim() ? sp.firstName : (localMatch.firstName || ''),
-      lastName: sp.lastName?.trim() ? sp.lastName : (localMatch.lastName || ''),
-      photo: sp.photo?.trim() ? sp.photo : localMatch.photo,
-      notes: sp.notes?.trim() ? sp.notes : localMatch.notes,
-      position: sp.position || localMatch.position,
+      number: spNum,
+      firstName: pickStr(sp.firstName, primaryLocal?.firstName, secondaryLocal?.firstName),
+      lastName: pickStr(sp.lastName, primaryLocal?.lastName, secondaryLocal?.lastName),
+      photo: pickOpt(sp.photo, primaryLocal?.photo, secondaryLocal?.photo),
+      notes: pickOpt(sp.notes, primaryLocal?.notes, secondaryLocal?.notes),
+      position: sp.position || primaryLocal?.position || secondaryLocal?.position,
     };
   });
 

@@ -965,8 +965,9 @@ export const TeamExportImportModal: React.FC<TeamExportImportModalProps> = ({
                       onChange={(e) => {
                         const file = e.target.files?.[0];
                         if (file) handleFileSelect(file);
+                        e.target.value = '';
                       }}
-                      accept=".json,application/json"
+                      accept=".json,application/json,text/plain,*/*"
                       className="hidden"
                     />
                     <FileJson className="w-12 h-12 mx-auto mb-2 text-emerald-400 opacity-80" />
@@ -1181,9 +1182,11 @@ export const TeamExportImportModal: React.FC<TeamExportImportModalProps> = ({
                             Pełne zastąpienie
                           </strong>
                           <span className="text-[11px] text-slate-400">
-                            {importPreview.preserveExistingMatchesOnOverwrite
-                              ? 'Zastępuje obecny skład zawodników i dane klubu (zapisane mecze pozostają bez zmian).'
-                              : 'Zastępuje obecny skład i mecze zawartością wczytanego pliku.'}
+                            {readOnly
+                              ? 'Zastępuje lokalnie zapisane dane zawodników (mecze i statystyki pokoju pozostają bez zmian).'
+                              : importPreview.preserveExistingMatchesOnOverwrite || importPreview.matches.length === 0
+                                ? 'Zastępuje obecny skład zawodników (zapisane mecze i statystyki pozostają bez zmian).'
+                                : 'Zastępuje obecny skład i mecze zawartością wczytanego pliku.'}
                           </span>
                         </div>
                       </label>

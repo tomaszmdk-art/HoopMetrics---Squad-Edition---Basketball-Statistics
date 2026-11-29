@@ -1,12 +1,8 @@
 import { ClubProfile, Match, Player, TeamCategory } from '../types/basketball';
 import {
-  getClubProfile,
-  getMatches,
-  getPlayers,
   saveClubProfile,
   saveMatchesBulk,
-  savePlayer,
-  deletePlayer,
+  replacePlayersInRoom,
   deleteMatch,
 } from './db';
 import { pushServerStateImmediate } from './syncService';
@@ -374,13 +370,19 @@ export function inspectImportJson(jsonStr: string): ImportPreviewResult {
     // Players
     const rawPlayers: unknown[] = Array.isArray(parsed.players) ? parsed.players : [];
     const validPlayers: Player[] = rawPlayers
-      .filter((p: any): p is Player => p && typeof p.id === 'string' && typeof p.number === 'number')
-      .map((p) => ({
-        ...p,
-        teamCategory: p.teamCategory || 'TEAM',
-        firstName: typeof p.firstName === 'string' ? p.firstName : '',
-        lastName: typeof p.lastName === 'string' ? p.lastName : '',
-      }));
+      .map((p: any): Player | null => {
+        if (!p || typeof p.id !== 'string') return null;
+        const num = typeof p.number === 'number' ? p.number : Number(p.number);
+        if (!Number.isFinite(num)) return null;
+        return {
+          ...p,
+          number: num,
+          teamCategory: p.teamCategory || 'TEAM',
+          firstName: typeof p.firstName === 'string' ? p.firstName : '',
+          lastName: typeof p.lastName === 'string' ? p.lastName : '',
+        };
+      })
+      .filter((p): p is Player => p !== null);
 
     if (validMatches.length === 0 && validPlayers.length === 0 && !clubProfile) {
       return {
@@ -444,6 +446,86 @@ export function inspectImportJson(jsonStr: string): ImportPreviewResult {
   }
 }
 
+function collectMatchReferencedPlayerIds(matches: Match[]): Set<string> {
+  const ids = new Set<string>();
+  for (const m of matches) {
+    m.rosterPlayerIds?.forEach((id) => ids.add(id));
+    m.onCourtPlayerIds?.forEach((id) => ids.add(id));
+    Object.keys(m.playerSecondsPlayed || {}).forEach((id) => ids.add(id));
+    Object.values(m.playerQuarterSecondsPlayed || {}).forEach((qMap) =>
+      Object.keys(qMap || {}).forEach((id) => ids.add(id))
+    );
+    Object.values(m.playerBankedQuarterSeconds || {}).forEach((qMap) =>
+      Object.keys(qMap || {}).forEach((id) => ids.add(id))
+    );
+    m.events?.forEach((e) => {
+      if (e.playerId) ids.add(e.playerId);
+      if (e.subOutPlayerId) ids.add(e.subOutPlayerId);
+      if (e.assistedByPlayerId) ids.add(e.assistedByPlayerId);
+      e.onCourtPlayerIds?.forEach((id) => ids.add(id));
+    });
+  }
+  return ids;
+}
+
+function remapNumberMap(
+  rec: Record<string, number> | undefined,
+  idRemap: Map<string, string>,
+  sumCollisions: boolean = true
+): Record<string, number> | undefined {
+  if (!rec) return undefined;
+  const out: Record<string, number> = {};
+  for (const [key, val] of Object.entries(rec)) {
+    const nextKey = idRemap.get(key) || key;
+    if (sumCollisions && out[nextKey] !== undefined) {
+      out[nextKey] += val;
+    } else {
+      out[nextKey] = val;
+    }
+  }
+  return out;
+}
+
+function remapQuarterNumberMap(
+  rec: Record<number, Record<string, number>> | undefined,
+  idRemap: Map<string, string>
+): Record<number, Record<string, number>> | undefined {
+  if (!rec) return undefined;
+  const out: Record<number, Record<string, number>> = {};
+  for (const [quarterKey, qMap] of Object.entries(rec)) {
+    const qNum = Number(quarterKey);
+    const remapped = remapNumberMap(qMap, idRemap, true);
+    if (remapped) {
+      out[qNum] = remapped;
+    }
+  }
+  return out;
+}
+
+function remapMatchesPlayerIds(matches: Match[], idRemap: Map<string, string>): Match[] {
+  if (idRemap.size === 0 || matches.length === 0) return matches;
+  const mapId = (id: string) => idRemap.get(id) || id;
+  const mapIdArray = (arr?: string[]) =>
+    arr ? Array.from(new Set(arr.map(mapId))) : undefined;
+
+  return matches.map((m) => ({
+    ...m,
+    rosterPlayerIds: mapIdArray(m.rosterPlayerIds) || [],
+    onCourtPlayerIds: mapIdArray(m.onCourtPlayerIds) || [],
+    playerSecondsPlayed: remapNumberMap(m.playerSecondsPlayed, idRemap, true),
+    playerQuarterSecondsPlayed: remapQuarterNumberMap(m.playerQuarterSecondsPlayed, idRemap),
+    playerBankedQuarterSeconds: remapQuarterNumberMap(m.playerBankedQuarterSeconds, idRemap),
+    onCourtEntryClock: remapNumberMap(m.onCourtEntryClock, idRemap, false),
+    events: (m.events || []).map((e) => ({
+      ...e,
+      playerId: e.playerId ? mapId(e.playerId) : e.playerId,
+      subOutPlayerId: e.subOutPlayerId ? mapId(e.subOutPlayerId) : e.subOutPlayerId,
+      assistedByPlayerId: e.assistedByPlayerId ? mapId(e.assistedByPlayerId) : e.assistedByPlayerId,
+      onCourtPlayerIds: mapIdArray(e.onCourtPlayerIds),
+    })),
+  }));
+}
+
 /**
  * Executes the actual import of team data into IndexedDB & syncs to cloud
  */
@@ -478,91 +560,215 @@ export async function executeTeamImport(
     await saveClubProfile(finalClub);
   }
 
-  // 2. Players
-  let finalPlayers: Player[] = [];
+  // 2. Players — match imported players to existing room players across both merge & overwrite
+  //    so existing player IDs (and all MatchEvent / playing-time statistics) stay intact.
+  const referencedIds = collectMatchReferencedPlayerIds(currentMatches);
+  const prioritizedExisting = [...currentPlayers].sort((a, b) => {
+    const aServer = a.id.startsWith('local-') ? 1 : 0;
+    const bServer = b.id.startsWith('local-') ? 1 : 0;
+    if (aServer !== bServer) return aServer - bServer;
+    const aRef = referencedIds.has(a.id) ? 0 : 1;
+    const bRef = referencedIds.has(b.id) ? 0 : 1;
+    if (aRef !== bRef) return aRef - bRef;
+    return (a.createdAt || 0) - (b.createdAt || 0);
+  });
+
+  const normalizedIncoming = preview.players.map((p) => ({
+    ...p,
+    number: Number(p.number),
+    teamCategory: p.teamCategory || 'TEAM',
+  }));
+
+  const matchedExistingByImportIdx = new Map<number, Player>();
+  const usedExistingIds = new Set<string>();
+
+  // Pass 1: exact ID or exact (number, teamCategory)
+  normalizedIncoming.forEach((p, idx) => {
+    const pCat = p.teamCategory || 'TEAM';
+    const byId = prioritizedExisting.find(
+      (cur) => !usedExistingIds.has(cur.id) && cur.id === p.id
+    );
+    const byNumAndCat = !byId
+      ? prioritizedExisting.find(
+          (cur) =>
+            !usedExistingIds.has(cur.id) &&
+            Number(cur.number) === p.number &&
+            (cur.teamCategory || 'TEAM') === pCat
+        )
+      : undefined;
+    const match = byId || byNumAndCat;
+    if (match) {
+      matchedExistingByImportIdx.set(idx, match);
+      usedExistingIds.add(match.id);
+    }
+  });
+
+  // Pass 2: cross-category jersey number fallback (e.g. 'TEAM' import vs 'U13'/'U15' room player)
+  normalizedIncoming.forEach((p, idx) => {
+    if (matchedExistingByImportIdx.has(idx)) return;
+    const byNumberOnly = prioritizedExisting.find(
+      (cur) => !usedExistingIds.has(cur.id) && Number(cur.number) === p.number
+    );
+    if (byNumberOnly) {
+      matchedExistingByImportIdx.set(idx, byNumberOnly);
+      usedExistingIds.add(byNumberOnly.id);
+    }
+  });
+
+  const idRemap = new Map<string, string>();
+  const importedNumbersSet = new Set<number>(normalizedIncoming.map((p) => p.number));
+  const finalPlayerMap = new Map<string, Player>();
   let importedPhotosCount = 0;
 
+  const resolveCategory = (existing: Player | undefined, importedCat: TeamCategory): TeamCategory => {
+    if (!existing) return importedCat;
+    if (!pushToServer && !existing.id.startsWith('local-') && existing.teamCategory) {
+      return existing.teamCategory;
+    }
+    if (existing.teamCategory && existing.teamCategory !== 'TEAM' && importedCat === 'TEAM') {
+      return existing.teamCategory;
+    }
+    return importedCat;
+  };
+
+  const resolveUnmatchedTargetId = (rawId: string): string => {
+    if (pushToServer) return rawId;
+    return rawId.startsWith('local-') ? rawId : `local-${rawId}`;
+  };
+
   if (mode === 'overwrite') {
-    // Clear existing players and set imported players
-    for (const p of currentPlayers) {
-      await deletePlayer(p.id);
+    normalizedIncoming.forEach((p, idx) => {
+      const existing = matchedExistingByImportIdx.get(idx);
+      const targetId = existing ? existing.id : resolveUnmatchedTargetId(p.id);
+      if (p.id !== targetId) {
+        idRemap.set(p.id, targetId);
+      }
+      const nextPlayer: Player = {
+        ...(existing || {}),
+        ...p,
+        id: targetId,
+        number: p.number,
+        teamCategory: resolveCategory(existing, p.teamCategory || 'TEAM'),
+        firstName: p.firstName?.trim() ? p.firstName : '',
+        lastName: p.lastName?.trim() ? p.lastName : '',
+        photo: p.photo || undefined,
+        notes: p.notes || undefined,
+        position: p.position || existing?.position,
+        createdAt: existing?.createdAt || p.createdAt || Date.now() + idx,
+      };
+      finalPlayerMap.set(nextPlayer.id, nextPlayer);
+      if (nextPlayer.photo) importedPhotosCount++;
+    });
+
+    // In spectator mode, preserve unmatched server-synced slots (stripped of local PII)
+    // so existing live match events and server polling stay aligned without resurrecting duplicates.
+    if (!pushToServer) {
+      for (const cur of currentPlayers) {
+        if (!cur.id.startsWith('local-') && !finalPlayerMap.has(cur.id)) {
+          finalPlayerMap.set(cur.id, {
+            ...cur,
+            firstName: '',
+            lastName: '',
+            photo: undefined,
+            notes: undefined,
+          });
+        }
+      }
     }
-    for (const p of preview.players) {
-      const normalized = { ...p, teamCategory: p.teamCategory || 'TEAM' };
-      await savePlayer(normalized);
-      if (normalized.photo) importedPhotosCount++;
-    }
-    finalPlayers = preview.players.map((p) => ({ ...p, teamCategory: p.teamCategory || 'TEAM' }));
   } else {
-    // Merge mode: match by id first, otherwise by (number, teamCategory) preserving existing room player id
-    const playerMap = new Map<string, Player>();
-    for (const p of currentPlayers) {
-      playerMap.set(p.id, p);
+    // Merge mode: keep existing room players (cleaning stale duplicate local- extras sharing a merged jersey number)
+    for (const cur of currentPlayers) {
+      const isMergedAlready = usedExistingIds.has(cur.id);
+      const isStaleLocalDuplicate =
+        !isMergedAlready &&
+        cur.id.startsWith('local-') &&
+        !referencedIds.has(cur.id) &&
+        importedNumbersSet.has(Number(cur.number));
+      if (!isStaleLocalDuplicate) {
+        finalPlayerMap.set(cur.id, cur);
+      }
     }
 
-    for (const p of preview.players) {
-      const pCategory = p.teamCategory || 'TEAM';
-      const existingById = playerMap.get(p.id);
-      const existingByNumber = !existingById
-        ? Array.from(playerMap.values()).find(
-            (cur) => cur.number === p.number && (cur.teamCategory || 'TEAM') === pCategory
-          )
-        : undefined;
-      const existing = existingById || existingByNumber;
-
+    normalizedIncoming.forEach((p, idx) => {
+      const existing = matchedExistingByImportIdx.get(idx);
       if (existing) {
+        if (p.id !== existing.id) {
+          idRemap.set(p.id, existing.id);
+        }
         const merged: Player = {
           ...existing,
           ...p,
-          id: existing.id, // Preserve room player ID so live MatchEvent links keep resolving
-          teamCategory: pCategory,
-          firstName: p.firstName?.trim() ? p.firstName : (existing.firstName || ''),
-          lastName: p.lastName?.trim() ? p.lastName : (existing.lastName || ''),
+          id: existing.id,
+          number: p.number,
+          teamCategory: resolveCategory(existing, p.teamCategory || 'TEAM'),
+          firstName: p.firstName?.trim() ? p.firstName : existing.firstName || '',
+          lastName: p.lastName?.trim() ? p.lastName : existing.lastName || '',
           photo: p.photo || existing.photo,
           notes: p.notes || existing.notes,
+          position: p.position || existing.position,
+          createdAt: existing.createdAt || p.createdAt || Date.now() + idx,
         };
-        playerMap.set(existing.id, merged);
-        await savePlayer(merged);
+        finalPlayerMap.set(merged.id, merged);
         if (merged.photo) importedPhotosCount++;
       } else {
-        const normalized: Player = { ...p, teamCategory: pCategory };
-        playerMap.set(normalized.id, normalized);
-        await savePlayer(normalized);
-        if (normalized.photo) importedPhotosCount++;
+        const targetId = resolveUnmatchedTargetId(p.id);
+        if (p.id !== targetId) {
+          idRemap.set(p.id, targetId);
+        }
+        const created: Player = {
+          ...p,
+          id: targetId,
+          teamCategory: p.teamCategory || 'TEAM',
+          createdAt: p.createdAt || Date.now() + idx,
+        };
+        finalPlayerMap.set(created.id, created);
+        if (created.photo) importedPhotosCount++;
       }
-    }
-    finalPlayers = Array.from(playerMap.values()).sort((a, b) => a.number - b.number);
+    });
   }
 
+  const finalPlayers = Array.from(finalPlayerMap.values()).sort(
+    (a, b) => Number(a.number) - Number(b.number)
+  );
+  await replacePlayersInRoom(finalPlayers);
+
   // 3. Matches
+  const remappedPreviewMatches = remapMatchesPlayerIds(preview.matches, idRemap);
   let finalMatches: Match[] = [];
+
   if (mode === 'overwrite') {
-    if (preview.preserveExistingMatchesOnOverwrite) {
+    if (!pushToServer) {
+      // Spectators sync matches from the room server; do not wipe live/room matches on local roster import.
+      if (currentMatches.length > 0) {
+        finalMatches = currentMatches;
+      } else if (remappedPreviewMatches.length > 0) {
+        await saveMatchesBulk(remappedPreviewMatches);
+        finalMatches = remappedPreviewMatches;
+      }
+    } else if (preview.preserveExistingMatchesOnOverwrite || remappedPreviewMatches.length === 0) {
       finalMatches = currentMatches;
     } else {
       for (const m of currentMatches) {
         await deleteMatch(m.id);
       }
-      if (preview.matches.length > 0) {
-        await saveMatchesBulk(preview.matches);
-      }
-      finalMatches = preview.matches;
+      await saveMatchesBulk(remappedPreviewMatches);
+      finalMatches = remappedPreviewMatches;
     }
   } else {
     const matchMap = new Map<string, Match>();
     for (const m of currentMatches) {
       matchMap.set(m.id, m);
     }
-    for (const m of preview.matches) {
+    for (const m of remappedPreviewMatches) {
       const existing = matchMap.get(m.id);
-      if (!existing || (m.updatedAt || 0) >= (existing.updatedAt || 0)) {
+      if (!existing || (m.updatedAt || 0) > (existing.updatedAt || 0)) {
         matchMap.set(m.id, m);
       }
     }
     finalMatches = Array.from(matchMap.values()).sort(
       (a, b) => (b.updatedAt || 0) - (a.updatedAt || 0)
     );
-    if (preview.matches.length > 0 && finalMatches.length > 0) {
+    if (remappedPreviewMatches.length > 0 && finalMatches.length > 0) {
       await saveMatchesBulk(finalMatches);
     }
   }
