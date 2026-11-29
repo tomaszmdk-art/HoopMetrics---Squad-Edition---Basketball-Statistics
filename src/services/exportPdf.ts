@@ -11,6 +11,9 @@ import {
   getMatchSeason,
 } from '../types/basketball';
 import {
+  PasarellaSegmentStats,
+  aggregatePasarellaLineups,
+  calculatePasarellaSegments,
   calculatePlayerQuarterSeconds,
   calculatePlayerStats,
   calculateTeamStats,
@@ -151,6 +154,7 @@ const ACTION_DESCRIPTIONS: Record<string, string> = {
 interface MatchChartPoint {
   index: number;
   quarter: number;
+  clockSeconds?: number;
   ourScore: number;
   oppScore: number;
   diff: number;
@@ -169,6 +173,7 @@ function computeNiceStep(range: number, targetTicks: number): number {
 function buildMatchChartSeries(match: Match): {
   points: MatchChartPoint[];
   quarterStarts: Array<{ quarter: number; index: number }>;
+  quarterMidpoints: Array<{ quarter: number; index: number }>;
   maxOurLead: number;
   maxOppLead: number;
   leadChanges: number;
@@ -223,6 +228,7 @@ function buildMatchChartSeries(match: Match): {
     points.push({
       index: i + 1,
       quarter: q,
+      clockSeconds: typeof e.clockSeconds === 'number' ? e.clockSeconds : undefined,
       ourScore,
       oppScore,
       diff,
@@ -242,7 +248,86 @@ function buildMatchChartSeries(match: Match): {
     });
   }
 
-  return { points, quarterStarts, maxOurLead, maxOppLead, leadChanges };
+  const totalActions = Math.max(1, points.length - 1);
+  const fullQuarterSeconds = (match.quarterMinutes || 8) * 60;
+  const qHalfClock = fullQuarterSeconds / 2;
+  const quarterMidpoints: Array<{ quarter: number; index: number }> = [];
+
+  for (let qi = 0; qi < quarterStarts.length; qi++) {
+    const qs = quarterStarts[qi];
+    if (qs.quarter > 4) continue;
+    const qStartIdx = qs.index;
+    const qEndIdx = qi + 1 < quarterStarts.length ? quarterStarts[qi + 1].index : totalActions;
+
+    const qEvents: Array<{ index: number; clockSeconds?: number }> = [];
+    for (let i = 0; i < events.length; i++) {
+      if ((events[i].quarter || 1) === qs.quarter) {
+        qEvents.push({
+          index: i + 1,
+          clockSeconds: typeof events[i].clockSeconds === 'number' ? events[i].clockSeconds : undefined,
+        });
+      }
+    }
+    if (qEvents.length === 0) continue;
+
+    const quarterReachedSecondHalf =
+      qs.quarter < lastQuarter ||
+      match.status === 'finished' ||
+      (qs.quarter === (match.currentQuarter || 1) &&
+        typeof match.clockSeconds === 'number' &&
+        match.clockSeconds <= qHalfClock);
+
+    const hasValidClock = qEvents.some((item) => typeof item.clockSeconds === 'number');
+    let halfIdx: number | null = null;
+
+    if (hasValidClock) {
+      const firstSecondPos = qEvents.findIndex(
+        (item) => typeof item.clockSeconds === 'number' && item.clockSeconds <= qHalfClock
+      );
+      if (firstSecondPos !== -1) {
+        const curr = qEvents[firstSecondPos];
+        let prev: { index: number; clockSeconds?: number } | null = null;
+        for (let k = firstSecondPos - 1; k >= 0; k--) {
+          if (typeof qEvents[k].clockSeconds === 'number') {
+            prev = qEvents[k];
+            break;
+          }
+        }
+        if (prev && typeof prev.clockSeconds === 'number' && typeof curr.clockSeconds === 'number') {
+          if (prev.clockSeconds > curr.clockSeconds) {
+            const t = Math.max(
+              0,
+              Math.min(1, (prev.clockSeconds - qHalfClock) / (prev.clockSeconds - curr.clockSeconds))
+            );
+            halfIdx = prev.index + t * (curr.index - prev.index);
+          } else {
+            halfIdx = (prev.index + curr.index) / 2;
+          }
+        } else if (curr.index > qStartIdx && typeof curr.clockSeconds === 'number') {
+          const t =
+            fullQuarterSeconds > curr.clockSeconds
+              ? Math.max(
+                  0,
+                  Math.min(1, (fullQuarterSeconds - qHalfClock) / (fullQuarterSeconds - curr.clockSeconds))
+                )
+              : 0.5;
+          halfIdx = qStartIdx + t * (curr.index - qStartIdx);
+        } else if (qEndIdx > qStartIdx) {
+          halfIdx = qStartIdx + Math.min(0.45, (qEndIdx - qStartIdx) * 0.25);
+        }
+      } else if (quarterReachedSecondHalf && qEndIdx > qStartIdx) {
+        halfIdx = qStartIdx + (qEndIdx - qStartIdx) * 0.85;
+      }
+    } else if (quarterReachedSecondHalf && qEndIdx > qStartIdx) {
+      halfIdx = (qStartIdx + qEndIdx) / 2;
+    }
+
+    if (halfIdx !== null && halfIdx > 0 && halfIdx < totalActions) {
+      quarterMidpoints.push({ quarter: qs.quarter, index: halfIdx });
+    }
+  }
+
+  return { points, quarterStarts, quarterMidpoints, maxOurLead, maxOppLead, leadChanges };
 }
 
 function drawMatchChartsSection(
@@ -297,6 +382,15 @@ function drawMatchChartsSection(
     doc.text(title, cardStartX + 3.5, y + 5.2);
   };
 
+  const drawDashedVLine = (vx: number, y1: number, y2: number, dashLen = 1.25, gapLen = 1.0) => {
+    let curY = y1;
+    while (curY < y2) {
+      const nextY = Math.min(y2, curY + dashLen);
+      doc.line(vx, curY, vx, nextY);
+      curY = nextY + gapLen;
+    }
+  };
+
   const drawQuarterDividers = (cardStartX: number) => {
     doc.setFont(fontName, 'bold');
     doc.setFontSize(5.4);
@@ -316,11 +410,45 @@ function drawMatchChartsSection(
       doc.text(qLabel, midX, plotBottom + 3.4, { align: 'center' });
     }
 
+    // Half-quarter dashed pasarella lines (1/2 of each quarter)
+    for (const qm of series.quarterMidpoints) {
+      const mx = toX(qm.index, cardStartX);
+      if (mx <= cardStartX + padLeft + 0.5 || mx >= cardStartX + padLeft + plotW - 0.5) continue;
+      doc.setDrawColor(100, 116, 139);
+      doc.setLineWidth(0.24);
+      drawDashedVLine(mx, plotTop, plotBottom, 1.2, 1.0);
+      if (mx < cardStartX + padLeft + plotW - 7) {
+        doc.setFont(fontName, 'normal');
+        doc.setFontSize(4.7);
+        doc.setTextColor(100, 116, 139);
+        doc.text('1/2', mx + 0.7, plotTop + 2.4);
+      }
+    }
+
     doc.setFont(fontName, 'normal');
     doc.setFontSize(5.3);
     doc.setTextColor(148, 163, 184);
     doc.text('Start', cardStartX + padLeft, plotBottom + 6.4);
+
+    if (series.quarterMidpoints.length > 0) {
+      const centerLegendX = cardStartX + padLeft + plotW / 2;
+      const legendLabel = '1/2 kwarty (pasarella)';
+      doc.setFont(fontName, 'normal');
+      doc.setFontSize(4.9);
+      const lw = doc.getTextWidth(legendLabel);
+      const swatchStartX = centerLegendX - (lw + 6) / 2;
+      doc.setDrawColor(100, 116, 139);
+      doc.setLineWidth(0.24);
+      doc.line(swatchStartX, plotBottom + 5.7, swatchStartX + 1.4, plotBottom + 5.7);
+      doc.line(swatchStartX + 2.3, plotBottom + 5.7, swatchStartX + 3.7, plotBottom + 5.7);
+      doc.setTextColor(100, 116, 139);
+      doc.text(legendLabel, swatchStartX + 4.8, plotBottom + 6.4);
+    }
+
     const eventCount = match.events?.length || 0;
+    doc.setFont(fontName, 'normal');
+    doc.setFontSize(5.3);
+    doc.setTextColor(148, 163, 184);
     doc.text(
       eventCount > 0 ? `Akcja ${eventCount}` : 'Koniec',
       cardStartX + padLeft + plotW,
@@ -830,17 +958,40 @@ export async function exportMatchPdf(
     const autoTableFinalY: number = doc.lastAutoTable.finalY || 120;
     currentY = autoTableFinalY + 4;
 
+    const pasarellaSegments: PasarellaSegmentStats[] = calculatePasarellaSegments(
+      match,
+      rosterPlayers,
+      matchSeason
+    );
+    const pasarellaAggregates = aggregatePasarellaLineups(pasarellaSegments);
+    const bestLineup = pasarellaAggregates[0];
+
     const leaderLabel = (s?: PlayerMatchStats) =>
       s ? (allowPii ? s.playerName : `Zawodnik #${s.playerNumber}`) : '-';
-    const leadersText = `Punkty: ${topScorer ? `${leaderLabel(topScorer)} (${topScorer.pts} pkt)` : '-'}   |   Zbiórki: ${topReb ? `${leaderLabel(topReb)} (${topReb.totReb} zb)` : '-'}   |   Asysty: ${topAst ? `${leaderLabel(topAst)} (${topAst.ast} ast)` : '-'}   |   EVAL: ${topEval ? `${leaderLabel(topEval)} (${topEval.eval})` : '-'}   |   Czas gry: ${topMinutes ? `${leaderLabel(topMinutes)} (${formatSecondsToMMSS(topMinutes.secondsPlayed)})` : '-'}`;
+    const bestLineupSnippet = bestLineup
+      ? `   |   Najlepsza piątka (WEP): ${bestLineup.lineupNumbers.map((n) => `#${n}`).join(',')} (${
+          bestLineup.totalWep > 0 ? `+${bestLineup.totalWep}` : bestLineup.totalWep
+        })`
+      : '';
+    const baseLeadersText = `Punkty: ${topScorer ? `${leaderLabel(topScorer)} (${topScorer.pts} pkt)` : '-'}   |   Zbiórki: ${topReb ? `${leaderLabel(topReb)} (${topReb.totReb} zb)` : '-'}   |   Asysty: ${topAst ? `${leaderLabel(topAst)} (${topAst.ast} ast)` : '-'}   |   EVAL: ${topEval ? `${leaderLabel(topEval)} (${topEval.eval})` : '-'}   |   Czas gry: ${topMinutes ? `${leaderLabel(topMinutes)} (${formatSecondsToMMSS(topMinutes.secondsPlayed)})` : '-'}`;
+
     doc.setFont(fontName, 'normal');
     doc.setFontSize(7.6);
-    const splitLeaders = doc.splitTextToSize(leadersText, pageWidth - 69);
+    const baseSplit = doc.splitTextToSize(baseLeadersText, pageWidth - 69);
+    const withLineupSplit = doc.splitTextToSize(baseLeadersText + bestLineupSnippet, pageWidth - 69);
 
     const safeBottomY = pageHeight - 10;
-    const leadersHeight = Math.max(5, splitLeaders.length * 3.8 + 1.5);
     const recapHeight = match.aiCoachRecap ? 20 : 0;
     const gapBelowCharts = 4;
+
+    // Only append the best-lineup snippet on Page 1 if it doesn't push a 15-player Page 1 tight
+    const useLineupSnippet =
+      Boolean(bestLineup) &&
+      (withLineupSplit.length === baseSplit.length ||
+        safeBottomY - currentY - gapBelowCharts - (withLineupSplit.length * 3.8 + 1.5) - recapHeight >= 40);
+    const splitLeaders = useLineupSnippet ? withLineupSplit : baseSplit;
+
+    const leadersHeight = Math.max(5, splitLeaders.length * 3.8 + 1.5);
     const availWithBelow = safeBottomY - currentY - gapBelowCharts - leadersHeight - recapHeight;
     const availChartsOnly = safeBottomY - currentY - 2;
 
@@ -905,6 +1056,300 @@ export async function exportMatchPdf(
       doc.setTextColor(51, 65, 85);
       const splitRecap = doc.splitTextToSize(match.aiCoachRecap, pageWidth - 36);
       doc.text(splitRecap.slice(0, 3), 18, currentY + 9.5);
+    }
+
+    // SECTION 1B: PASARELLA & WEP 5-PLAYER LINEUP ANALYSIS PAGE
+    if (pasarellaSegments.length > 0) {
+      doc.addPage('landscape');
+
+      doc.setFillColor(10, 25, 47);
+      doc.rect(0, 0, pageWidth, 20, 'F');
+
+      doc.setFont(fontName, 'bold');
+      doc.setFontSize(13);
+      doc.setTextColor(245, 158, 11);
+      doc.text(`${clubName} • PASARELLA I EFEKTYWNOŚĆ PIĄTEK (WEP)`, 14, 10);
+
+      const quarterMin = match.quarterMinutes || 8;
+      doc.setFont(fontName, 'normal');
+      doc.setFontSize(8);
+      doc.setTextColor(226, 232, 240);
+      doc.text(
+        `Mecz: ${clubProfile.shortName || clubProfile.name || 'Nasz Zespół'} ${match.ourScore} : ${match.opponentScore} ${match.opponent || 'Przeciwnik'}   |   Połowa kwarty: ${quarterMin / 2}:00 min   |   Sezon: ${season}`,
+        14,
+        16
+      );
+
+      doc.setFont(fontName, 'bold');
+      doc.setFontSize(10);
+      doc.setTextColor(255, 255, 255);
+      doc.text(`WYNIK: ${match.ourScore} : ${match.opponentScore}`, pageWidth - 14, 13, {
+        align: 'right',
+      });
+
+      const formatNumbersOnly = (nums: number[]) =>
+        nums.length > 0 ? nums.map((n) => `#${n}`).join(', ') : 'Brak danych składu';
+
+      const formatLineupRankingLabel = (ids: string[], nums: number[]) => {
+        if (nums.length === 0 && ids.length === 0) return 'Brak danych składu';
+        if (!allowPii) return formatNumbersOnly(nums);
+        const byId = new Map(rosterPlayers.map((p) => [p.id, p]));
+        const byNum = new Map(rosterPlayers.map((p) => [Number(p.number), p]));
+        return ids
+          .map((id, idx) => {
+            const num = nums[idx];
+            const p = byId.get(id) ?? (num !== undefined ? byNum.get(num) : undefined);
+            const displayNum = num !== undefined ? `#${num}` : p ? `#${p.number}` : '';
+            if (!p) return displayNum || id;
+            const last = (p.lastName || '').trim();
+            const firstInitial = (p.firstName || '').trim() ? `${p.firstName.trim()[0]}. ` : '';
+            const shortName = last ? `${firstInitial}${last}` : getPlayerFullName(p);
+            return `${displayNum} ${shortName}`.trim();
+          })
+          .join(', ');
+      };
+
+      let pasY = 26;
+      doc.setFont(fontName, 'bold');
+      doc.setFontSize(9.5);
+      doc.setTextColor(15, 23, 42);
+      doc.text('1. PRZEBIEG POŁÓW KWART (ODCINKI PASARELLI)', 14, pasY);
+
+      const segHeaders = [
+        'Odcinek',
+        'Piątka na parkiecie',
+        'Wynik',
+        '+/-',
+        'FG (C/P)',
+        'FT (C/P)',
+        'ZB (A/O)',
+        'AST',
+        'PRZ',
+        'BLK',
+        'STR',
+        'FAULE',
+        'WEP',
+        'Ocena',
+      ];
+
+      const segRows = pasarellaSegments.map((seg) => [
+        seg.label,
+        formatNumbersOnly(seg.lineupNumbers),
+        `${seg.ptsFor}:${seg.ptsAgainst}`,
+        seg.plusMinus > 0 ? `+${seg.plusMinus}` : `${seg.plusMinus}`,
+        `${seg.fgm}/${seg.fga}`,
+        `${seg.ftm}/${seg.fta}`,
+        `${seg.totReb} (${seg.offReb}/${seg.defReb})`,
+        seg.ast,
+        seg.stl,
+        seg.blk,
+        seg.tov,
+        seg.fouls,
+        seg.wep > 0 ? `+${seg.wep.toFixed(1)}` : seg.wep.toFixed(1),
+        seg.rating,
+      ]);
+
+      autoTable(doc, {
+        startY: pasY + 2.5,
+        head: [segHeaders],
+        body: segRows,
+        theme: 'grid',
+        styles: {
+          font: fontName,
+          fontSize: 7.2,
+          cellPadding: 1.25,
+          textColor: [15, 23, 42],
+          lineColor: [203, 213, 225],
+          lineWidth: 0.1,
+          valign: 'middle',
+        },
+        headStyles: {
+          font: fontName,
+          fontStyle: 'bold',
+          fillColor: [15, 23, 42],
+          textColor: [255, 255, 255],
+          halign: 'center',
+          fontSize: 7.2,
+        },
+        columnStyles: {
+          0: { halign: 'center', fontStyle: 'bold', cellWidth: 15 },
+          1: { halign: 'left', fontStyle: 'bold', cellWidth: 60 },
+          2: { halign: 'center', fontStyle: 'bold', cellWidth: 18 },
+          3: { halign: 'center', fontStyle: 'bold', cellWidth: 13 },
+          4: { halign: 'center', cellWidth: 18 },
+          5: { halign: 'center', cellWidth: 17 },
+          6: { halign: 'center', cellWidth: 21 },
+          7: { halign: 'center', cellWidth: 12 },
+          8: { halign: 'center', cellWidth: 12 },
+          9: { halign: 'center', cellWidth: 12 },
+          10: { halign: 'center', cellWidth: 12 },
+          11: { halign: 'center', cellWidth: 14 },
+          12: { halign: 'center', fontStyle: 'bold', cellWidth: 17 },
+          13: { halign: 'center', fontStyle: 'bold', cellWidth: 28 },
+        },
+        didParseCell: (data) => {
+          if (data.section !== 'body') return;
+          const seg = pasarellaSegments[data.row.index];
+          if (!seg) return;
+          if (data.column.index === 3) {
+            if (seg.plusMinus > 0) data.cell.styles.textColor = [5, 150, 105];
+            else if (seg.plusMinus < 0) data.cell.styles.textColor = [225, 29, 72];
+          } else if (data.column.index === 12 || data.column.index === 13) {
+            if (seg.wep >= 12) {
+              data.cell.styles.textColor = [4, 120, 87];
+              data.cell.styles.fillColor = [236, 253, 245];
+            } else if (seg.wep >= 4) {
+              data.cell.styles.textColor = [5, 150, 105];
+            } else if (seg.wep <= -4) {
+              data.cell.styles.textColor = [225, 29, 72];
+              data.cell.styles.fillColor = [255, 241, 242];
+            } else {
+              data.cell.styles.textColor = [71, 85, 105];
+            }
+          }
+        },
+        margin: { left: 14, right: 14 },
+      });
+
+      // @ts-expect-error autoTable adds lastAutoTable to doc
+      pasY = (doc.lastAutoTable?.finalY || 105) + 6;
+
+      if (pasarellaAggregates.length > 0) {
+        if (pasY + 32 > pageHeight - 12) {
+          doc.addPage('landscape');
+          pasY = 14;
+        }
+
+        doc.setFont(fontName, 'bold');
+        doc.setFontSize(9.5);
+        doc.setTextColor(15, 23, 42);
+        doc.text('2. RANKING UNIKALNYCH PIĄTEK W MECZU (SUMA WEP)', 14, pasY);
+
+        const aggHeaders = [
+          'Poz.',
+          'Skład piątki',
+          'Odcinki gry',
+          'Wynik',
+          '+/-',
+          'FG',
+          'ZB',
+          'AST',
+          'PRZ/BLK',
+          'STR/F',
+          'WEP suma',
+          'WEP śr.',
+          'Ocena',
+        ];
+
+        const aggRows = pasarellaAggregates.map((agg, idx) => [
+          `${idx + 1}.`,
+          formatLineupRankingLabel(agg.lineupPlayerIds, agg.lineupNumbers),
+          agg.segmentLabels.join(', '),
+          `${agg.ptsFor}:${agg.ptsAgainst}`,
+          agg.plusMinus > 0 ? `+${agg.plusMinus}` : `${agg.plusMinus}`,
+          `${agg.fgm}/${agg.fga}`,
+          agg.totReb,
+          agg.ast,
+          `${agg.stl}/${agg.blk}`,
+          `${agg.tov}/${agg.fouls}`,
+          agg.totalWep > 0 ? `+${agg.totalWep.toFixed(1)}` : agg.totalWep.toFixed(1),
+          agg.avgWep > 0 ? `+${agg.avgWep.toFixed(1)}` : agg.avgWep.toFixed(1),
+          agg.rating,
+        ]);
+
+        autoTable(doc, {
+          startY: pasY + 2.5,
+          head: [aggHeaders],
+          body: aggRows,
+          theme: 'grid',
+          styles: {
+            font: fontName,
+            fontSize: 7.1,
+            cellPadding: 1.25,
+            textColor: [15, 23, 42],
+            lineColor: [203, 213, 225],
+            lineWidth: 0.1,
+            valign: 'middle',
+          },
+          headStyles: {
+            font: fontName,
+            fontStyle: 'bold',
+            fillColor: [30, 41, 59],
+            textColor: [255, 255, 255],
+            halign: 'center',
+            fontSize: 7.1,
+          },
+          columnStyles: {
+            0: { halign: 'center', fontStyle: 'bold', cellWidth: 10 },
+            1: { halign: 'left', fontStyle: 'bold', cellWidth: allowPii ? 70 : 52 },
+            2: { halign: 'left', cellWidth: allowPii ? 34 : 52 },
+            3: { halign: 'center', fontStyle: 'bold', cellWidth: 16 },
+            4: { halign: 'center', fontStyle: 'bold', cellWidth: 13 },
+            5: { halign: 'center', cellWidth: 15 },
+            6: { halign: 'center', cellWidth: 11 },
+            7: { halign: 'center', cellWidth: 11 },
+            8: { halign: 'center', cellWidth: 15 },
+            9: { halign: 'center', cellWidth: 15 },
+            10: { halign: 'center', fontStyle: 'bold', cellWidth: 17 },
+            11: { halign: 'center', fontStyle: 'bold', cellWidth: 16 },
+            12: { halign: 'center', fontStyle: 'bold', cellWidth: 26 },
+          },
+          didParseCell: (data) => {
+            if (data.section !== 'body') return;
+            const agg = pasarellaAggregates[data.row.index];
+            if (!agg) return;
+            if (data.column.index === 4) {
+              if (agg.plusMinus > 0) data.cell.styles.textColor = [5, 150, 105];
+              else if (agg.plusMinus < 0) data.cell.styles.textColor = [225, 29, 72];
+            } else if (data.column.index === 10 || data.column.index === 11 || data.column.index === 12) {
+              if (agg.avgWep >= 12) {
+                data.cell.styles.textColor = [4, 120, 87];
+                data.cell.styles.fillColor = [236, 253, 245];
+              } else if (agg.avgWep >= 4) {
+                data.cell.styles.textColor = [5, 150, 105];
+              } else if (agg.avgWep <= -4) {
+                data.cell.styles.textColor = [225, 29, 72];
+                data.cell.styles.fillColor = [255, 241, 242];
+              } else {
+                data.cell.styles.textColor = [71, 85, 105];
+              }
+            }
+          },
+          margin: { left: 14, right: 14 },
+        });
+
+        // @ts-expect-error autoTable adds lastAutoTable to doc
+        pasY = (doc.lastAutoTable?.finalY || pasY + 28) + 5;
+      }
+
+      // WEP Formula & Methodology Legend Card
+      if (pasY + 21 > pageHeight - 10) {
+        doc.addPage('landscape');
+        pasY = 14;
+      }
+      doc.setFillColor(248, 250, 252);
+      doc.setDrawColor(203, 213, 225);
+      doc.setLineWidth(0.25);
+      doc.roundedRect(14, pasY, pageWidth - 28, 19.5, 2, 2, 'FD');
+
+      doc.setFont(fontName, 'bold');
+      doc.setFontSize(7.8);
+      doc.setTextColor(180, 83, 9);
+      doc.text('PROPONOWANA MIARA OCENY PIĄTEK — WEP (WSKAŹNIK EFEKTYWNOŚCI PIĄTKI)', 18, pasY + 5);
+
+      doc.setFont(fontName, 'normal');
+      doc.setFontSize(7.1);
+      doc.setTextColor(51, 65, 85);
+      doc.text(
+        'Wzór: WEP = (+/- × 1,5) + Zbiórki + (Asysty × 1,2) + (Przechwyty × 1,5) + Bloki − (Straty × 1,5) − (Faule × 0,5) − (Niecelne FG × 0,4) − (Niecelne FT × 0,2)',
+        18,
+        pasY + 9.8
+      );
+      doc.text(
+        'Interpretacja: Łączy wynik piątki (+/-) z jakością gry zespołowej i dyscypliną w obronie/ataku.   |   Skala odcinka: >= +12 Dominacja  |  +4..+11,9 Na plusie  |  -3,9..+3,9 Wyrównana  |  <= -4,0 Do poprawy',
+        18,
+        pasY + 14.5
+      );
     }
   }
 

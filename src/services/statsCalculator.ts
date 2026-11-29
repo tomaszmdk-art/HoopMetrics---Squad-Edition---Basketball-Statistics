@@ -1158,3 +1158,385 @@ export function rebuildMatchPlayerLinksAndStats(
   };
 }
 
+export interface PasarellaSegmentStats {
+  key: string;
+  label: string;
+  quarter: number;
+  half: 1 | 2;
+  lineupKey: string;
+  lineupPlayerIds: string[];
+  lineupNumbers: number[];
+  ptsFor: number;
+  ptsAgainst: number;
+  plusMinus: number;
+  fgm: number;
+  fga: number;
+  ftm: number;
+  fta: number;
+  offReb: number;
+  defReb: number;
+  totReb: number;
+  ast: number;
+  stl: number;
+  blk: number;
+  tov: number;
+  fouls: number;
+  eventsCount: number;
+  wep: number;
+  rating: string;
+}
+
+export interface PasarellaLineupAggregate {
+  lineupKey: string;
+  lineupPlayerIds: string[];
+  lineupNumbers: number[];
+  segmentsCount: number;
+  segmentLabels: string[];
+  ptsFor: number;
+  ptsAgainst: number;
+  plusMinus: number;
+  fgm: number;
+  fga: number;
+  totReb: number;
+  ast: number;
+  stl: number;
+  blk: number;
+  tov: number;
+  fouls: number;
+  totalWep: number;
+  avgWep: number;
+  rating: string;
+}
+
+export function getWepRatingLabel(wep: number): string {
+  if (wep >= 12) return 'Dominacja';
+  if (wep >= 4) return 'Na plusie';
+  if (wep > -4) return 'Wyrównana';
+  return 'Do poprawy';
+}
+
+function computeWepScore(params: {
+  plusMinus: number;
+  totReb: number;
+  ast: number;
+  stl: number;
+  blk: number;
+  tov: number;
+  fouls: number;
+  missedFg: number;
+  missedFt: number;
+}): number {
+  const raw =
+    params.plusMinus * 1.5 +
+    params.totReb * 1.0 +
+    params.ast * 1.2 +
+    params.stl * 1.5 +
+    params.blk * 1.0 -
+    params.tov * 1.5 -
+    params.fouls * 0.5 -
+    params.missedFg * 0.4 -
+    params.missedFt * 0.2;
+  return Number(raw.toFixed(1));
+}
+
+export function calculatePasarellaSegments(
+  match: Match,
+  allPlayers: Player[] = [],
+  defaultSeason = '2026/2027'
+): PasarellaSegmentStats[] {
+  const events = match.events || [];
+  if (events.length === 0) return [];
+
+  const resolution = resolveMatchPlayerAliases(match, allPlayers, defaultSeason);
+  const playerById = new Map<string, Player>();
+  for (const p of allPlayers) {
+    playerById.set(p.id, p);
+  }
+  for (const [orphanId, target] of resolution.orphanIdToTargetPlayer.entries()) {
+    playerById.set(orphanId, target);
+  }
+
+  const quarterMinutes = match.quarterMinutes || 8;
+  const qHalfClock = (quarterMinutes * 60) / 2;
+
+  interface SegmentBucket {
+    key: string;
+    label: string;
+    quarter: number;
+    half: 1 | 2;
+    events: MatchEvent[];
+  }
+
+  const bucketMap = new Map<string, SegmentBucket>();
+
+  const ensureBucket = (quarter: number, half: 1 | 2): SegmentBucket => {
+    const key = quarter >= 5 ? 'OT' : `Q${quarter}-${half}`;
+    const label = quarter >= 5 ? 'OT' : `Q${quarter} ${half === 1 ? 'I' : 'II'}`;
+    let b = bucketMap.get(key);
+    if (!b) {
+      b = { key, label, quarter, half, events: [] };
+      bucketMap.set(key, b);
+    }
+    return b;
+  };
+
+  let maxQuarter = Math.min(5, Math.max(1, match.currentQuarter || 1));
+  for (const e of events) {
+    const q = Math.min(5, Math.max(1, e.quarter || 1));
+    if (q > maxQuarter) maxQuarter = q;
+  }
+
+  for (let q = 1; q <= Math.min(4, maxQuarter); q++) {
+    ensureBucket(q, 1);
+    const quarterCompleted = q < maxQuarter || match.status === 'finished';
+    const currentInSecondHalf =
+      q === match.currentQuarter && typeof match.clockSeconds === 'number' && match.clockSeconds <= qHalfClock;
+    const hasSecondHalfEvents = events.some(
+      (e) => (e.quarter || 1) === q && typeof e.clockSeconds === 'number' && e.clockSeconds <= qHalfClock
+    );
+    if (quarterCompleted || currentInSecondHalf || hasSecondHalfEvents) {
+      ensureBucket(q, 2);
+    }
+  }
+
+  for (const e of events) {
+    const q = Math.min(5, Math.max(1, e.quarter || 1));
+    let half: 1 | 2 = 1;
+    if (q <= 4 && typeof e.clockSeconds === 'number') {
+      half = e.clockSeconds > qHalfClock ? 1 : 2;
+    }
+    const bucket = ensureBucket(q, q >= 5 ? 1 : half);
+    bucket.events.push(e);
+  }
+
+  const resolveCanonicalId = (rawId: string): string => {
+    const mapped = resolution.orphanIdToTargetPlayer.get(rawId);
+    return mapped ? mapped.id : rawId;
+  };
+
+  const resolveNumberForId = (id: string): number | undefined => {
+    const p = playerById.get(id);
+    if (p) return Number(p.number);
+    const unresolved = resolution.unresolvedOrphans.get(id);
+    if (unresolved) return Number(unresolved.number);
+    return undefined;
+  };
+
+  const sortedBuckets = Array.from(bucketMap.values()).sort(
+    (a, b) => a.quarter - b.quarter || a.half - b.half
+  );
+
+  return sortedBuckets.map((bucket) => {
+    let ptsFor = 0;
+    let ptsAgainst = 0;
+    let fgm = 0;
+    let fga = 0;
+    let ftm = 0;
+    let fta = 0;
+    let offReb = 0;
+    let defReb = 0;
+    let ast = 0;
+    let stl = 0;
+    let blk = 0;
+    let tov = 0;
+    let fouls = 0;
+
+    const lineupVotes = new Map<string, { count: number; ids: string[] }>();
+    let fallbackSubLineup: string[] = [];
+    const actorIdsSet = new Set<string>();
+    const actorNumFallback = new Map<string, number>();
+
+    for (const e of bucket.events) {
+      const { ourPts, oppPts } = getEventPoints(e);
+      ptsFor += ourPts;
+      ptsAgainst += oppPts;
+
+      if (e.team === 'our') {
+        if (e.playerId) {
+          const cid = resolveCanonicalId(e.playerId);
+          actorIdsSet.add(cid);
+          if (e.playerNumber !== undefined) actorNumFallback.set(cid, Number(e.playerNumber));
+        } else if (e.playerNumber !== undefined) {
+          const best = findBestPlayerForMatchNumber(e.playerNumber, match, allPlayers, defaultSeason);
+          const keyId = best ? best.id : `legacy-num-${e.playerNumber}`;
+          actorIdsSet.add(keyId);
+          actorNumFallback.set(keyId, Number(e.playerNumber));
+        }
+      }
+
+      switch (e.type) {
+        case '2PT_MADE':
+        case '3PT_MADE':
+          fgm++;
+          fga++;
+          break;
+        case '2PT_MISS':
+        case '3PT_MISS':
+          fga++;
+          break;
+        case 'FT_MADE':
+          ftm++;
+          fta++;
+          break;
+        case 'FT_MISS':
+          fta++;
+          break;
+        case 'OFF_REB':
+          offReb++;
+          break;
+        case 'DEF_REB':
+          defReb++;
+          break;
+        case 'ASSIST':
+          ast++;
+          break;
+        case 'STEAL':
+          stl++;
+          break;
+        case 'BLOCK':
+          blk++;
+          break;
+        case 'TURNOVER':
+          tov++;
+          break;
+        case 'FOUL':
+          fouls++;
+          break;
+      }
+
+      if (Array.isArray(e.onCourtPlayerIds) && e.onCourtPlayerIds.length > 0) {
+        const normalizedIds = Array.from(new Set(e.onCourtPlayerIds.map(resolveCanonicalId))).sort();
+        const isSubEvent =
+          e.type === 'SUBSTITUTION' || e.type === 'SUB_IN' || e.type === 'SUB_OUT';
+        if (isSubEvent) {
+          fallbackSubLineup = normalizedIds;
+        } else {
+          const voteKey = normalizedIds.join('|');
+          const cur = lineupVotes.get(voteKey);
+          if (cur) cur.count++;
+          else lineupVotes.set(voteKey, { count: 1, ids: normalizedIds });
+        }
+      }
+    }
+
+    let chosenIds: string[] = [];
+    if (lineupVotes.size > 0) {
+      chosenIds = Array.from(lineupVotes.values()).sort((a, b) => b.count - a.count)[0].ids;
+    } else if (fallbackSubLineup.length > 0) {
+      chosenIds = fallbackSubLineup;
+    } else if (actorIdsSet.size > 0) {
+      chosenIds = Array.from(actorIdsSet).slice(0, 5);
+    }
+
+    const withNumbers = chosenIds
+      .map((id) => ({
+        id,
+        num: resolveNumberForId(id) ?? actorNumFallback.get(id),
+      }))
+      .sort((a, b) => (a.num ?? 999) - (b.num ?? 999));
+
+    const lineupPlayerIds = withNumbers.map((x) => x.id);
+    const lineupNumbers = withNumbers
+      .map((x) => x.num)
+      .filter((n): n is number => typeof n === 'number' && !Number.isNaN(n));
+    const lineupKey = lineupNumbers.length > 0 ? lineupNumbers.join(',') : lineupPlayerIds.join(',');
+
+    const plusMinus = ptsFor - ptsAgainst;
+    const totReb = offReb + defReb;
+    const wep = computeWepScore({
+      plusMinus,
+      totReb,
+      ast,
+      stl,
+      blk,
+      tov,
+      fouls,
+      missedFg: Math.max(0, fga - fgm),
+      missedFt: Math.max(0, fta - ftm),
+    });
+
+    return {
+      key: bucket.key,
+      label: bucket.label,
+      quarter: bucket.quarter,
+      half: bucket.half,
+      lineupKey,
+      lineupPlayerIds,
+      lineupNumbers,
+      ptsFor,
+      ptsAgainst,
+      plusMinus,
+      fgm,
+      fga,
+      ftm,
+      fta,
+      offReb,
+      defReb,
+      totReb,
+      ast,
+      stl,
+      blk,
+      tov,
+      fouls,
+      eventsCount: bucket.events.length,
+      wep,
+      rating: getWepRatingLabel(wep),
+    };
+  });
+}
+
+export function aggregatePasarellaLineups(
+  segments: PasarellaSegmentStats[]
+): PasarellaLineupAggregate[] {
+  const map = new Map<string, PasarellaLineupAggregate>();
+
+  for (const seg of segments) {
+    if (!seg.lineupKey || seg.lineupNumbers.length === 0) continue;
+    let agg = map.get(seg.lineupKey);
+    if (!agg) {
+      agg = {
+        lineupKey: seg.lineupKey,
+        lineupPlayerIds: seg.lineupPlayerIds,
+        lineupNumbers: seg.lineupNumbers,
+        segmentsCount: 0,
+        segmentLabels: [],
+        ptsFor: 0,
+        ptsAgainst: 0,
+        plusMinus: 0,
+        fgm: 0,
+        fga: 0,
+        totReb: 0,
+        ast: 0,
+        stl: 0,
+        blk: 0,
+        tov: 0,
+        fouls: 0,
+        totalWep: 0,
+        avgWep: 0,
+        rating: 'Wyrównana',
+      };
+      map.set(seg.lineupKey, agg);
+    }
+
+    agg.segmentsCount++;
+    agg.segmentLabels.push(seg.label);
+    agg.ptsFor += seg.ptsFor;
+    agg.ptsAgainst += seg.ptsAgainst;
+    agg.plusMinus += seg.plusMinus;
+    agg.fgm += seg.fgm;
+    agg.fga += seg.fga;
+    agg.totReb += seg.totReb;
+    agg.ast += seg.ast;
+    agg.stl += seg.stl;
+    agg.blk += seg.blk;
+    agg.tov += seg.tov;
+    agg.fouls += seg.fouls;
+    agg.totalWep = Number((agg.totalWep + seg.wep).toFixed(1));
+    agg.avgWep = Number((agg.totalWep / agg.segmentsCount).toFixed(1));
+    agg.rating = getWepRatingLabel(agg.avgWep);
+  }
+
+  return Array.from(map.values()).sort(
+    (a, b) => b.totalWep - a.totalWep || b.plusMinus - a.plusMinus
+  );
+}
