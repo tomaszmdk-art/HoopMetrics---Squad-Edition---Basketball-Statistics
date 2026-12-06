@@ -24,6 +24,7 @@ import {
   PlayCircle,
   Clock,
   Sparkles,
+  ArrowLeft,
   ArrowRight,
   ShieldCheck,
   Award,
@@ -698,6 +699,26 @@ export const ParentView: React.FC<ParentViewProps> = ({ onBackToHome, soundEnabl
 
   return (
     <div className="w-full max-w-6xl mx-auto px-3 sm:px-6 py-4 sm:py-6 space-y-6">
+      {onBackToHome && (
+        <div className="flex items-center justify-between gap-3">
+          <button
+            type="button"
+            onClick={() => {
+              playClickSound();
+              triggerHaptic(20);
+              onBackToHome();
+            }}
+            className="inline-flex items-center gap-2 px-3.5 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-200 text-xs font-bold transition active:scale-95"
+          >
+            <ArrowLeft className="w-4 h-4 text-amber-400" />
+            <span>Powrót do wyboru pokoju</span>
+          </button>
+          <span className="text-[11px] font-semibold text-slate-400 hidden sm:inline">
+            Samodzielny Tryb Rodzica (bez pokoju drużyny)
+          </span>
+        </div>
+      )}
+
       {/* 1. Header & Children Tabs */}
       <div className="rounded-3xl bg-slate-900 border border-slate-800 p-4 sm:p-6 shadow-xl relative overflow-hidden">
         <div

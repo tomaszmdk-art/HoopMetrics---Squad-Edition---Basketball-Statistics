@@ -261,20 +261,6 @@ export const RoomLobby: React.FC<RoomLobbyProps> = ({
             </div>
           </div>
 
-          {onOpenParentMode && (
-            <button
-              type="button"
-              onClick={() => {
-                playClickSound();
-                onOpenParentMode();
-              }}
-              className="flex items-center gap-1.5 px-3 py-2 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/40 text-rose-300 text-xs font-bold transition active:scale-95"
-            >
-              <Heart className="w-3.5 h-3.5 fill-current" />
-              <span className="hidden sm:inline">Tryb Rodzica (1 dziecko)</span>
-              <span className="sm:hidden">Rodzic</span>
-            </button>
-          )}
         </div>
       </header>
 
@@ -294,6 +280,43 @@ export const RoomLobby: React.FC<RoomLobbyProps> = ({
             zarządza meczem przez <strong className="text-amber-400">link trenera lub kod PIN</strong>.
           </p>
         </div>
+
+        {/* FULL-WIDTH PARENT MODE BANNER BUTTON (available without creating/joining a room) */}
+        {onOpenParentMode && (
+          <button
+            type="button"
+            onClick={() => {
+              playClickSound();
+              triggerHaptic(25);
+              onOpenParentMode();
+            }}
+            className="w-full text-left rounded-3xl bg-slate-900 hover:bg-slate-900/90 border border-rose-500/35 hover:border-rose-400/70 p-5 shadow-xl transition group flex flex-col sm:flex-row sm:items-center justify-between gap-4 active:scale-[0.99]"
+          >
+            <div className="flex items-start sm:items-center gap-3.5 min-w-0">
+              <div className="w-11 h-11 rounded-2xl bg-rose-500/15 border border-rose-500/40 flex items-center justify-center text-rose-400 shrink-0 group-hover:bg-rose-500/25 transition">
+                <Heart className="w-5 h-5 fill-current" />
+              </div>
+              <div className="min-w-0 space-y-1">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <h3 className="text-base sm:text-lg font-black text-white group-hover:text-rose-200 transition">
+                    Tryb Rodzica (Parent Mode)
+                  </h3>
+                  <span className="text-[10px] font-black uppercase tracking-wider px-2 py-0.5 rounded-full bg-rose-500/20 text-rose-300 border border-rose-500/35">
+                    Bez tworzenia pokoju
+                  </span>
+                </div>
+                <p className="text-xs text-slate-400 leading-relaxed">
+                  Śledź indywidualnie mecze na żywo, statystyki i rekordy własnego dziecka (do 3 profili) oraz eksportuj karty meczowe PDF — bez zakładania pokoju drużyny.
+                </p>
+              </div>
+            </div>
+
+            <div className="w-full sm:w-auto px-5 py-3 rounded-2xl bg-gradient-to-r from-rose-500 to-orange-500 group-hover:from-rose-400 group-hover:to-orange-400 text-slate-950 font-black text-xs sm:text-sm shadow-lg shadow-rose-950/40 transition flex items-center justify-center gap-2 shrink-0">
+              <span>Otwórz Tryb Rodzica</span>
+              <ArrowRight className="w-4 h-4 group-hover:translate-x-0.5 transition-transform" />
+            </div>
+          </button>
+        )}
 
         {/* Two Main Columns: Create vs Join */}
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 items-start">
