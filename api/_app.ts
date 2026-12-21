@@ -41,6 +41,16 @@ export interface ServerRoomState {
   clubProfile: ServerClubProfile;
   createdAt: number;
   lastUpdated: number;
+  _splitStorage?: boolean;
+}
+
+function computeFastHash(input: string): string {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < input.length; i++) {
+    hash ^= input.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return (hash >>> 0).toString(16);
 }
 
 const DEMO_SINGLE_TEAM_PLAYERS = [
@@ -112,6 +122,7 @@ function sanitizePlayerForStorage(p: any): any {
     lastName: '',
     number: Number(p.number) || 0,
     ...(p.position ? { position: p.position } : {}),
+    ...(p.season ? { season: String(p.season) } : {}),
     createdAt: typeof p.createdAt === 'number' ? p.createdAt : Date.now(),
   };
 }
@@ -268,6 +279,18 @@ async function getPgPool(): Promise<any | null> {
           data JSONB NOT NULL,
           updated_at BIGINT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS basketstats_matches (
+          room_id TEXT NOT NULL,
+          match_id TEXT NOT NULL,
+          data JSONB NOT NULL,
+          updated_at BIGINT NOT NULL,
+          PRIMARY KEY (room_id, match_id)
+        );
+        CREATE TABLE IF NOT EXISTS basketstats_room_assets (
+          room_id TEXT PRIMARY KEY,
+          badge_logo TEXT,
+          updated_at BIGINT NOT NULL
+        );
       `);
       return pool;
     })().catch((err) => {
@@ -351,10 +374,32 @@ function normalizeLoadedRoom(parsed: ServerRoomState): ServerRoomState | null {
   return parsed;
 }
 
-export async function saveRoom(room: ServerRoomState, throwOnDbError = false): Promise<void> {
-  roomsCache.set(room.roomId, room);
+function buildPgMetaPayload(room: ServerRoomState): ServerRoomState {
+  const safeClub: ServerClubProfile = room.clubProfile
+    ? { ...room.clubProfile, badgeLogoUrl: undefined }
+    : createDefaultClubProfile();
+  return {
+    ...room,
+    matches: [],
+    clubProfile: safeClub,
+    _splitStorage: true,
+  };
+}
 
-  // 1. PostgreSQL (Neon / Supabase / Vercel Postgres)
+export interface SaveRoomDeltaOptions {
+  changedMatches?: any[];
+  deletedMatchIds?: string[];
+  metaChanged?: boolean;
+  logoChanged?: boolean;
+  forceFullSync?: boolean;
+}
+
+export async function saveRoomDelta(
+  room: ServerRoomState,
+  deltaOpts: SaveRoomDeltaOptions = {},
+  throwOnDbError = false
+): Promise<void> {
+  // 1. PostgreSQL (Neon / Supabase / Vercel Postgres) - write only changed slices
   const connStr = getPostgresConnectionString();
   if (connStr) {
     const pool = await getPgPool();
@@ -363,19 +408,69 @@ export async function saveRoom(room: ServerRoomState, throwOnDbError = false): P
       if (throwOnDbError) throw new Error(errMsg);
     } else {
       try {
-        await pool.query(
-          `INSERT INTO basketstats_rooms (room_id, data, updated_at)
-           VALUES ($1, $2::jsonb, $3)
-           ON CONFLICT (room_id)
-           DO UPDATE SET data = EXCLUDED.data, updated_at = EXCLUDED.updated_at`,
-          [room.roomId, JSON.stringify(room), room.lastUpdated || Date.now()]
-        );
+        const needsFull = !room._splitStorage || Boolean(deltaOpts.forceFullSync);
+        const matchesToUpsert = needsFull ? room.matches || [] : deltaOpts.changedMatches || [];
+        const ts = room.lastUpdated || Date.now();
+
+        for (const m of matchesToUpsert) {
+          if (!m || !m.id) continue;
+          await pool.query(
+            `INSERT INTO basketstats_matches (room_id, match_id, data, updated_at)
+             VALUES ($1, $2, $3::jsonb, $4)
+             ON CONFLICT (room_id, match_id)
+             DO UPDATE SET data = EXCLUDED.data, updated_at = EXCLUDED.updated_at`,
+            [room.roomId, String(m.id), JSON.stringify(m), m.updatedAt || ts]
+          );
+        }
+
+        if (Array.isArray(deltaOpts.deletedMatchIds) && deltaOpts.deletedMatchIds.length > 0) {
+          await pool.query(
+            `DELETE FROM basketstats_matches WHERE room_id = $1 AND match_id = ANY($2::text[])`,
+            [room.roomId, deltaOpts.deletedMatchIds]
+          );
+        }
+
+        if (needsFull || deltaOpts.logoChanged) {
+          const logo = room.clubProfile?.badgeLogoUrl;
+          if (logo) {
+            await pool.query(
+              `INSERT INTO basketstats_room_assets (room_id, badge_logo, updated_at)
+               VALUES ($1, $2, $3)
+               ON CONFLICT (room_id)
+               DO UPDATE SET badge_logo = EXCLUDED.badge_logo, updated_at = EXCLUDED.updated_at`,
+              [room.roomId, logo, ts]
+            );
+          } else if (deltaOpts.logoChanged) {
+            await pool.query(`DELETE FROM basketstats_room_assets WHERE room_id = $1`, [room.roomId]);
+          }
+        }
+
+        if (needsFull || deltaOpts.metaChanged) {
+          const metaPayload = buildPgMetaPayload(room);
+          await pool.query(
+            `INSERT INTO basketstats_rooms (room_id, data, updated_at)
+             VALUES ($1, $2::jsonb, $3)
+             ON CONFLICT (room_id)
+             DO UPDATE SET data = EXCLUDED.data, updated_at = EXCLUDED.updated_at`,
+            [room.roomId, JSON.stringify(metaPayload), ts]
+          );
+        } else {
+          // Only match row(s) changed — bump updated_at without re-writing room JSONB
+          await pool.query(`UPDATE basketstats_rooms SET updated_at = $2 WHERE room_id = $1`, [
+            room.roomId,
+            ts,
+          ]);
+        }
+
+        room._splitStorage = true;
       } catch (err) {
         console.error(`Failed to save room ${room.roomId} to PostgreSQL:`, err);
         if (throwOnDbError) throw err;
       }
     }
   }
+
+  roomsCache.set(room.roomId, room);
 
   // 2. Upstash Redis / Vercel KV REST
   const redisCfg = getRedisRestConfig();
@@ -415,23 +510,82 @@ export async function saveRoom(room: ServerRoomState, throwOnDbError = false): P
   }
 }
 
+export async function saveRoom(room: ServerRoomState, throwOnDbError = false): Promise<void> {
+  return saveRoomDelta(room, { forceFullSync: true }, throwOnDbError);
+}
+
 export async function loadRoom(roomId: string): Promise<ServerRoomState | null> {
   const cleanId = sanitizeRoomId(roomId);
   if (!cleanId) return null;
 
-  // 1. PostgreSQL
+  // 1. PostgreSQL (validate warm in-memory cache via 8-byte updated_at before reading JSONB)
   const pool = await getPgPool();
   if (pool) {
     try {
+      const cached = roomsCache.get(cleanId);
+      if (cached) {
+        const tsCheck = await pool.query(
+          'SELECT updated_at FROM basketstats_rooms WHERE room_id = $1 LIMIT 1',
+          [cleanId]
+        );
+        if (tsCheck.rows && tsCheck.rows.length > 0) {
+          const dbTs = Number(tsCheck.rows[0].updated_at);
+          if (Number.isFinite(dbTs) && dbTs <= (cached.lastUpdated || 0)) {
+            return cached;
+          }
+        }
+      }
+
       const result = await pool.query(
-        'SELECT data FROM basketstats_rooms WHERE room_id = $1 LIMIT 1',
+        'SELECT data, updated_at FROM basketstats_rooms WHERE room_id = $1 LIMIT 1',
         [cleanId]
       );
       if (result.rows && result.rows.length > 0 && result.rows[0].data) {
         const rawData = result.rows[0].data;
+        const dbUpdatedAt = Number(result.rows[0].updated_at) || 0;
         const parsedObj = typeof rawData === 'string' ? JSON.parse(rawData) : rawData;
+
+        const [matchesRes, assetRes] = await Promise.all([
+          pool.query('SELECT data FROM basketstats_matches WHERE room_id = $1', [cleanId]),
+          pool.query('SELECT badge_logo FROM basketstats_room_assets WHERE room_id = $1 LIMIT 1', [
+            cleanId,
+          ]),
+        ]);
+
+        const splitMatches = (matchesRes.rows || [])
+          .map((r: any) => (typeof r.data === 'string' ? JSON.parse(r.data) : r.data))
+          .filter(Boolean);
+
+        // Merge legacy embedded matches (if any before migration) with split match rows
+        const legacyMatches = Array.isArray(parsedObj.matches) ? parsedObj.matches : [];
+        if (splitMatches.length > 0 || parsedObj._splitStorage) {
+          const mMap = new Map<string, any>();
+          for (const lm of legacyMatches) {
+            if (lm && lm.id) mMap.set(lm.id, lm);
+          }
+          for (const sm of splitMatches) {
+            if (sm && sm.id) {
+              const cur = mMap.get(sm.id);
+              if (!cur || (sm.updatedAt || 0) >= (cur.updatedAt || 0)) {
+                mMap.set(sm.id, sm);
+              }
+            }
+          }
+          parsedObj.matches = Array.from(mMap.values()).sort(
+            (a: any, b: any) => (b.updatedAt || 0) - (a.updatedAt || 0)
+          );
+        }
+
+        if (assetRes.rows && assetRes.rows.length > 0 && assetRes.rows[0].badge_logo) {
+          parsedObj.clubProfile = {
+            ...(parsedObj.clubProfile || createDefaultClubProfile()),
+            badgeLogoUrl: assetRes.rows[0].badge_logo,
+          };
+        }
+
         const parsed = normalizeLoadedRoom(parsedObj as ServerRoomState);
         if (parsed) {
+          parsed.lastUpdated = Math.max(parsed.lastUpdated || 0, dbUpdatedAt);
           roomsCache.set(cleanId, parsed);
           return parsed;
         }
@@ -829,7 +983,52 @@ export function createApiApp(options: CreateApiAppOptions = {}): Express {
     }
 
     const isCoach = isCoachRequestAuthorized(room, req);
-    res.json(buildPublicRoomState(room, isCoach));
+
+    const serverLogoHash = computeFastHash(room.clubProfile?.badgeLogoUrl || '');
+    const serverPlayers = room.players || [];
+    const serverPlayersHash = computeFastHash(JSON.stringify(serverPlayers));
+
+    const wantsDelta = since > 0 && !isCoach && req.query.delta === '1';
+    if (!wantsDelta) {
+      res.json({
+        ...buildPublicRoomState(room, isCoach),
+        logoHash: serverLogoHash,
+        playersHash: serverPlayersHash,
+      });
+      return;
+    }
+
+    const clientLogoHash = typeof req.query.logoHash === 'string' ? req.query.logoHash.trim() : '';
+    const clientPlayersHash =
+      typeof req.query.playersHash === 'string' ? req.query.playersHash.trim() : '';
+
+    const logoUnchanged = Boolean(clientLogoHash && clientLogoHash === serverLogoHash);
+    const playersUnchanged = Boolean(clientPlayersHash && clientPlayersHash === serverPlayersHash);
+
+    const allMatches = room.matches || [];
+    const deltaMatches = allMatches.filter((m: any) => (m?.updatedAt || 0) > since);
+    const allMatchIds = allMatches.map((m: any) => m?.id).filter(Boolean);
+
+    const clubOut =
+      logoUnchanged && room.clubProfile
+        ? { ...room.clubProfile, badgeLogoUrl: undefined }
+        : room.clubProfile;
+
+    res.json({
+      roomId: room.roomId,
+      matches: deltaMatches,
+      isDeltaMatches: true,
+      allMatchIds,
+      ...(playersUnchanged ? { playersUnchanged: true } : { players: serverPlayers }),
+      activeMatchId: room.activeMatchId || null,
+      deletedMatchIds: room.deletedMatchIds || [],
+      clubProfile: clubOut,
+      logoUnchanged,
+      logoHash: serverLogoHash,
+      playersHash: serverPlayersHash,
+      lastUpdated: room.lastUpdated,
+      isCoachAuthenticated: isCoach,
+    });
   });
 
   // Update room state (strictly requires coachToken or coachPin) and broadcast via WebSocket
@@ -841,16 +1040,24 @@ export function createApiApp(options: CreateApiAppOptions = {}): Express {
         return;
       }
 
-      const room = await loadRoom(roomId);
-      if (!room) {
+      const loadedRoom = await loadRoom(roomId);
+      if (!loadedRoom) {
         res.status(404).json({ error: 'Pokój drużyny nie istnieje' });
         return;
       }
 
-      if (!isCoachRequestAuthorized(room, req)) {
+      if (!isCoachRequestAuthorized(loadedRoom, req)) {
         res.status(401).json({ error: 'Brak uprawnień trenera (nieprawidłowy token lub PIN).' });
         return;
       }
+
+      const room: ServerRoomState = {
+        ...loadedRoom,
+        matches: [...(loadedRoom.matches || [])],
+        players: [...(loadedRoom.players || [])],
+        deletedMatchIds: [...(loadedRoom.deletedMatchIds || [])],
+        clubProfile: { ...(loadedRoom.clubProfile || createDefaultClubProfile()) },
+      };
 
       const {
         matches,
@@ -860,21 +1067,34 @@ export function createApiApp(options: CreateApiAppOptions = {}): Express {
         deletedMatchIds,
         clubProfile,
         newCoachPin,
+        compactResponse,
       } = req.body || {};
+
+      let metaChanged = false;
+      let logoChanged = false;
+      const changedMatches: any[] = [];
+      const newlyDeletedMatchIds: string[] = [];
 
       const deletedSet = new Set<string>(
         Array.isArray(room.deletedMatchIds) ? room.deletedMatchIds : []
       );
+      const prevDeletedCount = deletedSet.size;
 
       if (deletedMatchId && typeof deletedMatchId === 'string') {
+        if (!deletedSet.has(deletedMatchId)) newlyDeletedMatchIds.push(deletedMatchId);
         deletedSet.add(deletedMatchId);
       }
       if (Array.isArray(deletedMatchIds)) {
         for (const did of deletedMatchIds) {
           if (typeof did === 'string' && did) {
+            if (!deletedSet.has(did)) newlyDeletedMatchIds.push(did);
             deletedSet.add(did);
           }
         }
+      }
+
+      if (deletedSet.size !== prevDeletedCount) {
+        metaChanged = true;
       }
 
       const deletedArr = Array.from(deletedSet);
@@ -885,6 +1105,7 @@ export function createApiApp(options: CreateApiAppOptions = {}): Express {
       );
       if (room.activeMatchId && deletedSet.has(room.activeMatchId)) {
         room.activeMatchId = null;
+        metaChanged = true;
       }
 
       if (Array.isArray(matches)) {
@@ -899,11 +1120,18 @@ export function createApiApp(options: CreateApiAppOptions = {}): Express {
           const current = existingMap.get(m.id);
           if (!current) {
             existingMap.set(m.id, sanitizedMatch);
+            changedMatches.push(sanitizedMatch);
           } else {
             const incomingTs = sanitizedMatch.updatedAt || 0;
             const currentTs = current.updatedAt || 0;
-            if (incomingTs > currentTs || (incomingTs === currentTs && sanitizedMatch.status === 'finished' && current.status !== 'finished')) {
+            if (
+              incomingTs > currentTs ||
+              (incomingTs === currentTs &&
+                sanitizedMatch.status === 'finished' &&
+                current.status !== 'finished')
+            ) {
               existingMap.set(m.id, sanitizedMatch);
+              changedMatches.push(sanitizedMatch);
             }
           }
         }
@@ -914,40 +1142,88 @@ export function createApiApp(options: CreateApiAppOptions = {}): Express {
       }
 
       if (Array.isArray(players)) {
-        room.players = players.map(sanitizePlayerForStorage);
+        const nextPlayers = players.map(sanitizePlayerForStorage);
+        if (JSON.stringify(nextPlayers) !== JSON.stringify(room.players || [])) {
+          room.players = nextPlayers;
+          metaChanged = true;
+        }
       }
 
       if (clubProfile && typeof clubProfile.name === 'string') {
-        room.clubProfile = sanitizeClubForStorage({
+        const prevLogo = room.clubProfile?.badgeLogoUrl || '';
+        const candidateClub = sanitizeClubForStorage({
           ...room.clubProfile,
           ...clubProfile,
           categories: ['TEAM'],
-          updatedAt: Date.now(),
+          updatedAt: room.clubProfile?.updatedAt || Date.now(),
         });
+        const prevComparable = JSON.stringify({ ...room.clubProfile, updatedAt: 0 });
+        const nextComparable = JSON.stringify({ ...candidateClub, updatedAt: 0 });
+        if (prevComparable !== nextComparable) {
+          const nextClub = { ...candidateClub, updatedAt: Date.now() };
+          if ((nextClub.badgeLogoUrl || '') !== prevLogo) {
+            logoChanged = true;
+          }
+          room.clubProfile = nextClub;
+          metaChanged = true;
+        }
       }
 
-      if (activeMatchId !== undefined) {
+      if (activeMatchId !== undefined && activeMatchId !== room.activeMatchId) {
         room.activeMatchId = activeMatchId;
+        metaChanged = true;
       }
 
       if (room.activeMatchId) {
         const activeCandidate = room.matches.find(
           (m: any) => m && m.id === room.activeMatchId && m.status === 'live'
         );
-        if (!activeCandidate) {
+        if (!activeCandidate && room.activeMatchId !== null) {
           room.activeMatchId = null;
+          metaChanged = true;
         }
       }
 
-      if (typeof newCoachPin === 'string' && newCoachPin.trim().length >= 3) {
+      if (
+        typeof newCoachPin === 'string' &&
+        newCoachPin.trim().length >= 3 &&
+        newCoachPin.trim().slice(0, 16) !== room.coachPin
+      ) {
         room.coachPin = newCoachPin.trim().slice(0, 16);
+        metaChanged = true;
       }
 
-      room.lastUpdated = Math.max(Date.now(), (room.lastUpdated || 0) + 1);
-      await saveRoom(room);
+      const hasAnyDelta =
+        !room._splitStorage ||
+        changedMatches.length > 0 ||
+        newlyDeletedMatchIds.length > 0 ||
+        metaChanged ||
+        logoChanged;
 
-      const publicState = buildPublicRoomState(room, false);
-      options.onRoomUpdated?.(room.roomId, publicState);
+      if (hasAnyDelta) {
+        room.lastUpdated = Math.max(Date.now(), (room.lastUpdated || 0) + 1);
+        await saveRoomDelta(room, {
+          changedMatches,
+          deletedMatchIds: newlyDeletedMatchIds,
+          metaChanged,
+          logoChanged,
+        });
+
+        if (options.onRoomUpdated) {
+          const publicState = buildPublicRoomState(room, false);
+          options.onRoomUpdated(room.roomId, publicState);
+        }
+      }
+
+      if (compactResponse) {
+        res.json({
+          success: true,
+          roomId: room.roomId,
+          lastUpdated: room.lastUpdated,
+          matchesCount: room.matches.length,
+        });
+        return;
+      }
 
       res.json({
         success: true,

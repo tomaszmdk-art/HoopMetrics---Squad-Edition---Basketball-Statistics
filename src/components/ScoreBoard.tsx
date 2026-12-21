@@ -77,6 +77,7 @@ export const ScoreBoard: React.FC<ScoreBoardProps> = ({
   const [isEditingClock, setIsEditingClock] = useState(false);
   const [editMinutes, setEditMinutes] = useState(0);
   const [editSeconds, setEditSeconds] = useState(0);
+  const [spectatorClockSeconds, setSpectatorClockSeconds] = useState(match.clockSeconds);
 
   // Expandable dropdown menu for secondary match controls
   const [isMenuOpen, setIsMenuOpen] = useState(false);
@@ -88,7 +89,10 @@ export const ScoreBoard: React.FC<ScoreBoardProps> = ({
   const progressIntervalRef = useRef<NodeJS.Timeout | null>(null);
   const isLongPressTriggeredRef = useRef(false);
   const pressStartTimeRef = useRef<number>(0);
-  const touchHandledRef = useRef(false);
+  const activeClockPointerIdRef = useRef<number | null>(null);
+  const lastClockToggleAtRef = useRef<number>(0);
+  const activeAdjustPointerIdRef = useRef<number | null>(null);
+  const lastAdjustTapAtRef = useRef<number>(0);
 
   // Accelerating hold implementation for time adjustment (+1s and -1s)
   const holdTimerRef = useRef<{
@@ -114,10 +118,25 @@ export const ScoreBoard: React.FC<ScoreBoardProps> = ({
     }
   };
 
-  const handleClockAdjustPressStart = (direction: 1 | -1, e?: React.SyntheticEvent) => {
+  const handleClockAdjustPressStart = (
+    direction: 1 | -1,
+    e: React.PointerEvent<HTMLButtonElement>
+  ) => {
     if (readOnly || !onUpdateMatch) return;
-    if (e && e.cancelable) {
-      e.preventDefault();
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    if (activeAdjustPointerIdRef.current !== null) return;
+
+    const now = Date.now();
+    if (now - lastAdjustTapAtRef.current < 200) {
+      return;
+    }
+    lastAdjustTapAtRef.current = now;
+    activeAdjustPointerIdRef.current = e.pointerId;
+
+    try {
+      e.currentTarget.setPointerCapture?.(e.pointerId);
+    } catch {
+      // ignore if unsupported
     }
 
     clearHoldTimers();
@@ -131,10 +150,12 @@ export const ScoreBoard: React.FC<ScoreBoardProps> = ({
     holdTimerRef.current.startTime = startTime;
     holdTimerRef.current.direction = direction;
 
-    // 2. Start hold detection timeout (300ms)
+    // 2. Start hold detection timeout (450ms clearly separates tap from hold)
     holdTimerRef.current.timeout = setTimeout(() => {
+      if (activeAdjustPointerIdRef.current !== e.pointerId) return;
       // Dynamic acceleration step that scrolls faster and faster in escalating tempo
       const stepAccelerating = () => {
+        if (activeAdjustPointerIdRef.current !== e.pointerId) return;
         const elapsed = Date.now() - startTime;
         let stepSeconds = 1;
         let nextIntervalMs = 180;
@@ -160,10 +181,25 @@ export const ScoreBoard: React.FC<ScoreBoardProps> = ({
       };
 
       stepAccelerating();
-    }, 300);
+    }, 450);
   };
 
-  const handleClockAdjustPressEnd = () => {
+  const handleClockAdjustPressEnd = (e?: React.PointerEvent<HTMLButtonElement>) => {
+    if (
+      e &&
+      activeAdjustPointerIdRef.current !== null &&
+      e.pointerId !== activeAdjustPointerIdRef.current
+    ) {
+      return;
+    }
+    if (e && e.currentTarget.hasPointerCapture?.(e.pointerId)) {
+      try {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      } catch {
+        // ignore
+      }
+    }
+    activeAdjustPointerIdRef.current = null;
     clearHoldTimers();
   };
 
@@ -173,17 +209,17 @@ export const ScoreBoard: React.FC<ScoreBoardProps> = ({
       if (longPressTimerRef.current) clearTimeout(longPressTimerRef.current);
       if (progressIntervalRef.current) clearInterval(progressIntervalRef.current);
       clearHoldTimers();
+      activeClockPointerIdRef.current = null;
+      activeAdjustPointerIdRef.current = null;
     };
   }, []);
 
-  const startClockPress = (isTouch: boolean = false) => {
+  const startClockPress = (e: React.PointerEvent<HTMLDivElement>) => {
     if (readOnly || !onUpdateMatch) return;
-    if (isTouch) {
-      touchHandledRef.current = true;
-    } else if (touchHandledRef.current) {
-      return;
-    }
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    if (activeClockPointerIdRef.current !== null) return;
 
+    activeClockPointerIdRef.current = e.pointerId;
     isLongPressTriggeredRef.current = false;
     pressStartTimeRef.current = Date.now();
     setIsHoldingClock(true);
@@ -215,26 +251,22 @@ export const ScoreBoard: React.FC<ScoreBoardProps> = ({
     }, 3000);
   };
 
-  const cancelClockPress = () => {
+  const cancelClockPress = (e?: React.PointerEvent<HTMLDivElement>) => {
+    if (e && activeClockPointerIdRef.current !== e.pointerId) return;
+    activeClockPointerIdRef.current = null;
     if (longPressTimerRef.current) clearTimeout(longPressTimerRef.current);
     if (progressIntervalRef.current) clearInterval(progressIntervalRef.current);
     setIsHoldingClock(false);
     setLongPressProgress(0);
   };
 
-  const endClockPress = (isTouch: boolean = false) => {
+  const endClockPress = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (activeClockPointerIdRef.current !== e.pointerId) return;
+    activeClockPointerIdRef.current = null;
     if (longPressTimerRef.current) clearTimeout(longPressTimerRef.current);
     if (progressIntervalRef.current) clearInterval(progressIntervalRef.current);
     setIsHoldingClock(false);
     setLongPressProgress(0);
-
-    if (isTouch) {
-      setTimeout(() => {
-        touchHandledRef.current = false;
-      }, 500);
-    } else if (touchHandledRef.current) {
-      return;
-    }
 
     // If held 3s+, long press already opened the modal! Do not trigger clock toggle
     if (isLongPressTriggeredRef.current) {
@@ -242,8 +274,13 @@ export const ScoreBoard: React.FC<ScoreBoardProps> = ({
       return;
     }
 
-    // Normal click/tap: "Kliknięcie na czas włącza/wyłacza zegar"
+    // Normal click/tap: "Kliknięcie na czas włącza/wyłacza zegar" with cooldown against touch bounce
     if (readOnly || !onUpdateMatch) return;
+    const now = Date.now();
+    if (now - lastClockToggleAtRef.current < 300) {
+      return;
+    }
+    lastClockToggleAtRef.current = now;
 
     toggleClock();
   };
@@ -256,6 +293,19 @@ export const ScoreBoard: React.FC<ScoreBoardProps> = ({
     endedQuarter: number;
     nextQuarter: number;
   } | null>(null);
+
+  // Sync spectator display clock whenever server state updates and tick locally every 1s while running
+  useEffect(() => {
+    setSpectatorClockSeconds(match.clockSeconds);
+  }, [match.id, match.clockSeconds, match.currentQuarter, match.isClockRunning]);
+
+  useEffect(() => {
+    if (!readOnly || !match.isClockRunning) return;
+    const interval = setInterval(() => {
+      setSpectatorClockSeconds((prev) => (prev > 0 ? prev - 1 : 0));
+    }, 1000);
+    return () => clearInterval(interval);
+  }, [readOnly, match.isClockRunning, match.id, match.currentQuarter]);
 
   // Timer interval: uses functional update to never overwrite concurrent actions or events
   useEffect(() => {
@@ -367,8 +417,9 @@ export const ScoreBoard: React.FC<ScoreBoardProps> = ({
     (e) => e.quarter === match.currentQuarter && e.type === 'OPP_FOUL'
   ).length;
 
-  const minutes = Math.floor(match.clockSeconds / 60);
-  const seconds = match.clockSeconds % 60;
+  const displayedClockSeconds = readOnly ? spectatorClockSeconds : match.clockSeconds;
+  const minutes = Math.floor(displayedClockSeconds / 60);
+  const seconds = displayedClockSeconds % 60;
   const formattedTime = `${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}`;
 
   const quarters = [1, 2, 3, 4, 5];
@@ -793,12 +844,10 @@ export const ScoreBoard: React.FC<ScoreBoardProps> = ({
               {!readOnly && (
                 <button
                   type="button"
-                  onMouseDown={(e) => handleClockAdjustPressStart(-1, e)}
-                  onMouseUp={handleClockAdjustPressEnd}
-                  onMouseLeave={handleClockAdjustPressEnd}
-                  onTouchStart={(e) => handleClockAdjustPressStart(-1, e)}
-                  onTouchEnd={handleClockAdjustPressEnd}
-                  onTouchCancel={handleClockAdjustPressEnd}
+                  onPointerDown={(e) => handleClockAdjustPressStart(-1, e)}
+                  onPointerUp={handleClockAdjustPressEnd}
+                  onPointerLeave={handleClockAdjustPressEnd}
+                  onPointerCancel={handleClockAdjustPressEnd}
                   onContextMenu={(e) => e.preventDefault()}
                   className="w-10 h-10 rounded-xl bg-slate-900 hover:bg-slate-800 active:bg-rose-500/25 text-rose-300 font-mono font-black text-sm border border-slate-700/80 active:scale-95 transition flex items-center justify-center select-none shrink-0 touch-none"
                   title="Odejmij 1s (przytrzymaj: przewijaj szybciej)"
@@ -809,12 +858,10 @@ export const ScoreBoard: React.FC<ScoreBoardProps> = ({
 
               {/* Digits Display: Tap anywhere on box to toggle Start/Pause, hold 3s to edit */}
               <div
-                onMouseDown={() => startClockPress(false)}
-                onMouseUp={() => endClockPress(false)}
-                onMouseLeave={cancelClockPress}
-                onTouchStart={() => startClockPress(true)}
-                onTouchEnd={() => endClockPress(true)}
-                onTouchCancel={cancelClockPress}
+                onPointerDown={startClockPress}
+                onPointerUp={endClockPress}
+                onPointerLeave={cancelClockPress}
+                onPointerCancel={cancelClockPress}
                 onContextMenu={(e) => e.preventDefault()}
                 style={{
                   borderColor: isHoldingClock
@@ -905,12 +952,10 @@ export const ScoreBoard: React.FC<ScoreBoardProps> = ({
               {!readOnly && (
                 <button
                   type="button"
-                  onMouseDown={(e) => handleClockAdjustPressStart(1, e)}
-                  onMouseUp={handleClockAdjustPressEnd}
-                  onMouseLeave={handleClockAdjustPressEnd}
-                  onTouchStart={(e) => handleClockAdjustPressStart(1, e)}
-                  onTouchEnd={handleClockAdjustPressEnd}
-                  onTouchCancel={handleClockAdjustPressEnd}
+                  onPointerDown={(e) => handleClockAdjustPressStart(1, e)}
+                  onPointerUp={handleClockAdjustPressEnd}
+                  onPointerLeave={handleClockAdjustPressEnd}
+                  onPointerCancel={handleClockAdjustPressEnd}
                   onContextMenu={(e) => e.preventDefault()}
                   className="w-10 h-10 rounded-xl bg-slate-900 hover:bg-slate-800 active:bg-emerald-500/25 text-emerald-300 font-mono font-black text-sm border border-slate-700/80 active:scale-95 transition flex items-center justify-center select-none shrink-0 touch-none"
                   title="Dodaj 1s (przytrzymaj: przewijaj szybciej)"
@@ -1063,12 +1108,10 @@ export const ScoreBoard: React.FC<ScoreBoardProps> = ({
             {!readOnly ? (
               <button
                 type="button"
-                onMouseDown={(e) => handleClockAdjustPressStart(-1, e)}
-                onMouseUp={handleClockAdjustPressEnd}
-                onMouseLeave={handleClockAdjustPressEnd}
-                onTouchStart={(e) => handleClockAdjustPressStart(-1, e)}
-                onTouchEnd={handleClockAdjustPressEnd}
-                onTouchCancel={handleClockAdjustPressEnd}
+                onPointerDown={(e) => handleClockAdjustPressStart(-1, e)}
+                onPointerUp={handleClockAdjustPressEnd}
+                onPointerLeave={handleClockAdjustPressEnd}
+                onPointerCancel={handleClockAdjustPressEnd}
                 onContextMenu={(e) => e.preventDefault()}
                 className="w-full max-w-[110px] h-9 xs:h-10 sm:h-11 shrink-0 rounded-xl bg-gradient-to-b from-slate-800 to-slate-900 hover:from-slate-700 hover:to-slate-800 active:from-rose-950 active:to-slate-900 text-rose-300 hover:text-white font-mono font-black text-lg xs:text-xl border-2 border-slate-700/80 shadow-md shadow-black/50 active:scale-95 transition flex items-center justify-center select-none touch-none"
                 title="Kliknij: -1 sekunda • Przytrzymaj: przewijaj czas szybciej w narastającym tempie"
@@ -1081,12 +1124,10 @@ export const ScoreBoard: React.FC<ScoreBoardProps> = ({
 
             {/* Game Clock Display Box: Click anywhere on box = Toggle Start/Stop; Hold 3s = Set time */}
             <div
-              onMouseDown={() => startClockPress(false)}
-              onMouseUp={() => endClockPress(false)}
-              onMouseLeave={cancelClockPress}
-              onTouchStart={() => startClockPress(true)}
-              onTouchEnd={() => endClockPress(true)}
-              onTouchCancel={cancelClockPress}
+              onPointerDown={startClockPress}
+              onPointerUp={endClockPress}
+              onPointerLeave={cancelClockPress}
+              onPointerCancel={cancelClockPress}
               onContextMenu={(e) => e.preventDefault()}
               style={{
                 borderColor: isHoldingClock
@@ -1187,12 +1228,10 @@ export const ScoreBoard: React.FC<ScoreBoardProps> = ({
             {!readOnly ? (
               <button
                 type="button"
-                onMouseDown={(e) => handleClockAdjustPressStart(1, e)}
-                onMouseUp={handleClockAdjustPressEnd}
-                onMouseLeave={handleClockAdjustPressEnd}
-                onTouchStart={(e) => handleClockAdjustPressStart(1, e)}
-                onTouchEnd={handleClockAdjustPressEnd}
-                onTouchCancel={handleClockAdjustPressEnd}
+                onPointerDown={(e) => handleClockAdjustPressStart(1, e)}
+                onPointerUp={handleClockAdjustPressEnd}
+                onPointerLeave={handleClockAdjustPressEnd}
+                onPointerCancel={handleClockAdjustPressEnd}
                 onContextMenu={(e) => e.preventDefault()}
                 className="w-full max-w-[110px] h-9 xs:h-10 sm:h-11 shrink-0 rounded-xl bg-gradient-to-b from-slate-800 to-slate-900 hover:from-slate-700 hover:to-slate-800 active:from-emerald-950 active:to-slate-900 text-emerald-300 hover:text-white font-mono font-black text-lg xs:text-xl border-2 border-slate-700/80 shadow-md shadow-black/50 active:scale-95 transition flex items-center justify-center select-none touch-none"
                 title="Kliknij: +1 sekunda • Przytrzymaj: przewijaj czas szybciej w narastającym tempie"

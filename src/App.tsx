@@ -58,6 +58,7 @@ import {
 import {
   mergeServerClubWithLocal,
   mergeServerPlayersWithLocal,
+  sanitizePlayerForServer,
 } from './services/playerDisplay';
 import {
   rebuildMatchPlayerLinksAndStats,
@@ -187,6 +188,7 @@ export default function App() {
   const [players, setPlayers] = useState<Player[]>([]);
   const playersRef = useRef<Player[]>([]);
   const [matches, setMatches] = useState<Match[]>([]);
+  const matchesRef = useRef<Match[]>([]);
   const [activeMatch, setActiveMatch] = useState<Match | undefined>(undefined);
   const activeMatchRef = useRef<Match | undefined>(undefined);
 
@@ -235,6 +237,9 @@ export default function App() {
 
   const lastLocalWriteAtRef = useRef<number>(0);
   const lastServerUpdatedRef = useRef<number>(0);
+  const lastClockCheckpointAtRef = useRef<number>(0);
+  const serverLogoHashRef = useRef<string>('');
+  const serverPlayersHashRef = useRef<string>('');
   const syncFingerprintsRef = useRef({
     club: '',
     players: '',
@@ -245,6 +250,10 @@ export default function App() {
   useEffect(() => {
     activeMatchRef.current = activeMatch;
   }, [activeMatch]);
+
+  useEffect(() => {
+    matchesRef.current = matches;
+  }, [matches]);
 
   useEffect(() => {
     playersRef.current = players;
@@ -360,6 +369,9 @@ export default function App() {
       setLobbyParentMode(false);
       setCurrentRoomId(normalizedRoomId);
       lastServerUpdatedRef.current = 0;
+      lastClockCheckpointAtRef.current = 0;
+      serverLogoHashRef.current = '';
+      serverPlayersHashRef.current = '';
       syncFingerprintsRef.current = { club: '', players: '', matches: '', activeMatch: '' };
 
       if (initialState) {
@@ -415,6 +427,7 @@ export default function App() {
     setPlayers([]);
     playersRef.current = [];
     setMatches([]);
+    matchesRef.current = [];
     setClubProfile(DEFAULT_CLUB_PROFILE);
     clubProfileRef.current = DEFAULT_CLUB_PROFILE;
     setJustCreatedRoom(false);
@@ -422,6 +435,9 @@ export default function App() {
     setLobbyParentMode(false);
     setRoomLoadError(null);
     lastServerUpdatedRef.current = 0;
+    lastClockCheckpointAtRef.current = 0;
+    serverLogoHashRef.current = '';
+    serverPlayersHashRef.current = '';
     syncFingerprintsRef.current = { club: '', players: '', matches: '', activeMatch: '' };
     updateUrlForRoom(null, false);
   }, [updateUrlForRoom]);
@@ -456,6 +472,9 @@ export default function App() {
           sessionRoleRef.current = null;
           setCurrentRoomId(null);
           lastServerUpdatedRef.current = 0;
+          lastClockCheckpointAtRef.current = 0;
+          serverLogoHashRef.current = '';
+          serverPlayersHashRef.current = '';
           syncFingerprintsRef.current = { club: '', players: '', matches: '', activeMatch: '' };
           setRoomId(null);
           setCoachToken(null);
@@ -464,6 +483,7 @@ export default function App() {
           activeMatchRef.current = undefined;
           setPlayers([]);
           setMatches([]);
+          matchesRef.current = [];
           setIsLoading(false);
         }
         return;
@@ -485,6 +505,9 @@ export default function App() {
 
       setCurrentRoomId(parsed.roomId);
       lastServerUpdatedRef.current = 0;
+      lastClockCheckpointAtRef.current = 0;
+      serverLogoHashRef.current = '';
+      serverPlayersHashRef.current = '';
       syncFingerprintsRef.current = { club: '', players: '', matches: '', activeMatch: '' };
       sessionRoleRef.current = targetRole;
       currentTabRef.current = targetTab;
@@ -507,6 +530,12 @@ export default function App() {
           serverData.lastUpdated
         );
       }
+      if (typeof serverData.logoHash === 'string') {
+        serverLogoHashRef.current = serverData.logoHash;
+      }
+      if (typeof serverData.playersHash === 'string') {
+        serverPlayersHashRef.current = serverData.playersHash;
+      }
 
       // Avoid echoing back our own local write immediately while clock/action is ticking
       if (!isReadOnlyViewer && !allowForCoach) {
@@ -515,9 +544,13 @@ export default function App() {
         }
       }
 
-      // 1. Club profile (preserve local coach names if stored)
+      // 1. Club profile (preserve local coach names and unchanged badge logo)
       if (serverData.clubProfile) {
-        const mergedClub = mergeServerClubWithLocal(serverData.clubProfile, clubProfileRef.current);
+        const incomingClub =
+          serverData.logoUnchanged && clubProfileRef.current?.badgeLogoUrl
+            ? { ...serverData.clubProfile, badgeLogoUrl: clubProfileRef.current.badgeLogoUrl }
+            : serverData.clubProfile;
+        const mergedClub = mergeServerClubWithLocal(incomingClub, clubProfileRef.current);
         const clubJson = JSON.stringify(mergedClub);
         if (clubJson !== syncFingerprintsRef.current.club) {
           syncFingerprintsRef.current.club = clubJson;
@@ -527,8 +560,8 @@ export default function App() {
         }
       }
 
-      // 2. Players (merge server jersey numbers with local names & photos)
-      if (Array.isArray(serverData.players)) {
+      // 2. Players (skip merge when server reports playersUnchanged)
+      if (!serverData.playersUnchanged && Array.isArray(serverData.players)) {
         const mergedPlayers = mergeServerPlayersWithLocal(
           serverData.players,
           playersRef.current,
@@ -551,22 +584,74 @@ export default function App() {
         addLocalDeletedMatchIds(serverData.deletedMatchIds, roomId);
       }
 
-      const validServerMatches = Array.isArray(serverData.matches)
-        ? serverData.matches.filter((m) => m && m.id && !serverDeletedSet.has(m.id))
-        : [];
-
-      // 3. Matches list
-      if (Array.isArray(serverData.matches)) {
+      // 3. Matches list (supports both full snapshot and delta matches)
+      let validServerMatches: Match[];
+      if (serverData.isDeltaMatches) {
+        const mergedMap = new Map<string, Match>();
+        for (const lm of matchesRef.current) {
+          if (lm && lm.id && !serverDeletedSet.has(lm.id)) {
+            mergedMap.set(lm.id, lm);
+          }
+        }
+        if (Array.isArray(serverData.allMatchIds)) {
+          const allowedIds = new Set(serverData.allMatchIds);
+          for (const existingId of Array.from(mergedMap.keys())) {
+            if (!allowedIds.has(existingId)) {
+              mergedMap.delete(existingId);
+              deleteMatch(existingId).catch(() => {});
+            }
+          }
+        }
+        const changedToPersist: Match[] = [];
+        if (Array.isArray(serverData.matches)) {
+          for (const sm of serverData.matches) {
+            if (!sm || !sm.id || serverDeletedSet.has(sm.id)) continue;
+            const cur = mergedMap.get(sm.id);
+            const smTs = sm.updatedAt || 0;
+            const curTs = cur?.updatedAt || 0;
+            if (
+              !cur ||
+              smTs >= curTs ||
+              (sm.status === 'finished' && cur.status !== 'finished')
+            ) {
+              mergedMap.set(sm.id, sm);
+              changedToPersist.push(sm);
+            }
+          }
+        }
+        validServerMatches = Array.from(mergedMap.values()).sort(
+          (a, b) => (b.updatedAt || 0) - (a.updatedAt || 0)
+        );
         const matchesFp = `${validServerMatches.length}:${validServerMatches
           .map((m) => `${m.id}-${m.updatedAt || 0}-${m.ourScore}-${m.opponentScore}-${m.status}-${m.events?.length || 0}`)
           .join(',')}`;
         if (matchesFp !== syncFingerprintsRef.current.matches) {
           syncFingerprintsRef.current.matches = matchesFp;
+          matchesRef.current = validServerMatches;
+          setMatches(validServerMatches);
+          if (changedToPersist.length > 0) {
+            saveMatchesBulk(changedToPersist).catch(() => {});
+          }
+        }
+      } else if (Array.isArray(serverData.matches)) {
+        validServerMatches = serverData.matches
+          .filter((m) => m && m.id && !serverDeletedSet.has(m.id))
+          .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+        const matchesFp = `${validServerMatches.length}:${validServerMatches
+          .map((m) => `${m.id}-${m.updatedAt || 0}-${m.ourScore}-${m.opponentScore}-${m.status}-${m.events?.length || 0}`)
+          .join(',')}`;
+        if (matchesFp !== syncFingerprintsRef.current.matches) {
+          syncFingerprintsRef.current.matches = matchesFp;
+          matchesRef.current = validServerMatches;
           setMatches(validServerMatches);
           if (validServerMatches.length > 0) {
             saveMatchesBulk(validServerMatches).catch(() => {});
           }
         }
+      } else {
+        validServerMatches = matchesRef.current.filter(
+          (m) => m && m.id && !serverDeletedSet.has(m.id)
+        );
       }
 
       // 4. Active live match
@@ -684,11 +769,19 @@ export default function App() {
         }
 
         const serverData = roomRes.data || pendingCreated;
-        if (serverData && typeof serverData.lastUpdated === 'number' && serverData.lastUpdated > 0) {
-          lastServerUpdatedRef.current = Math.max(
-            lastServerUpdatedRef.current,
-            serverData.lastUpdated
-          );
+        if (serverData) {
+          if (typeof serverData.lastUpdated === 'number' && serverData.lastUpdated > 0) {
+            lastServerUpdatedRef.current = Math.max(
+              lastServerUpdatedRef.current,
+              serverData.lastUpdated
+            );
+          }
+          if (typeof serverData.logoHash === 'string') {
+            serverLogoHashRef.current = serverData.logoHash;
+          }
+          if (typeof serverData.playersHash === 'string') {
+            serverPlayersHashRef.current = serverData.playersHash;
+          }
         }
         const serverConfirmedCoach = serverData
           ? Boolean(serverData.isCoachAuthenticated)
@@ -818,20 +911,77 @@ export default function App() {
           }
         }
 
-        // If coach has newer local offline changes, push them to server room
-        if (
-          isCoachActive &&
-          effectiveToken &&
-          (finalPlayers.length > 0 || finalMatches.length > 0 || mergedDeletedIds.length > 0)
-        ) {
-          lastLocalWriteAtRef.current = Date.now();
-          pushRoomStateImmediate(roomId!, effectiveToken, {
-            matches: finalMatches,
-            players: finalPlayers,
-            activeMatchId: finalActiveMatch?.id || null,
-            clubProfile: finalClub,
-            deletedMatchIds: mergedDeletedIds,
-          });
+        // Only push unsynced/newer local coach changes (never re-upload identical full room on reload)
+        if (isCoachActive && effectiveToken) {
+          if (!serverData) {
+            if (finalPlayers.length > 0 || finalMatches.length > 0 || mergedDeletedIds.length > 0) {
+              lastLocalWriteAtRef.current = Date.now();
+              pushRoomStateImmediate(roomId!, effectiveToken, {
+                matches: finalMatches,
+                players: finalPlayers,
+                activeMatchId: finalActiveMatch?.id || null,
+                clubProfile: finalClub,
+                deletedMatchIds: mergedDeletedIds,
+                compactResponse: true,
+              });
+            }
+          } else {
+            const serverMatchMap = new Map<string, Match>(
+              (serverData.matches || []).filter((m) => m && m.id).map((m) => [m.id, m])
+            );
+            const dirtyMatches = finalMatches.filter((lm) => {
+              const sm = serverMatchMap.get(lm.id);
+              if (!sm) return true;
+              const lTs = lm.updatedAt || 0;
+              const sTs = sm.updatedAt || 0;
+              return (
+                lTs > sTs ||
+                (lTs === sTs && lm.status === 'finished' && sm.status !== 'finished')
+              );
+            });
+            const serverDeletedSetFromRes = new Set<string>(serverData.deletedMatchIds || []);
+            const dirtyDeletedIds = mergedDeletedIds.filter(
+              (id) => !serverDeletedSetFromRes.has(id)
+            );
+            const playersDirty =
+              JSON.stringify(finalPlayers.map(sanitizePlayerForServer)) !==
+              JSON.stringify((serverData.players || []).map(sanitizePlayerForServer));
+            const clubDirty =
+              !serverData.clubProfile ||
+              ((finalClub.updatedAt || 0) > (serverData.clubProfile.updatedAt || 0) &&
+                JSON.stringify({
+                  ...finalClub,
+                  headCoach: '',
+                  assistantCoach: '',
+                  updatedAt: 0,
+                }) !==
+                  JSON.stringify({
+                    ...serverData.clubProfile,
+                    headCoach: '',
+                    assistantCoach: '',
+                    updatedAt: 0,
+                  }));
+            const activeMatchDirty =
+              (finalActiveMatch?.id || null) !== (serverData.activeMatchId || null);
+
+            if (
+              dirtyMatches.length > 0 ||
+              dirtyDeletedIds.length > 0 ||
+              playersDirty ||
+              clubDirty ||
+              activeMatchDirty
+            ) {
+              lastLocalWriteAtRef.current = Date.now();
+              pushRoomStateImmediate(roomId!, effectiveToken, {
+                ...(dirtyMatches.length > 0 ? { matches: dirtyMatches } : {}),
+                ...(playersDirty ? { players: finalPlayers } : {}),
+                ...(activeMatchDirty ? { activeMatchId: finalActiveMatch?.id || null } : {}),
+                ...(clubDirty ? { clubProfile: finalClub } : {}),
+                ...(dirtyDeletedIds.length > 0 ? { deletedMatchIds: mergedDeletedIds } : {}),
+                compactResponse: true,
+              });
+            }
+          }
         }
 
         // Seed fingerprints
@@ -854,6 +1004,7 @@ export default function App() {
 
         clubProfileRef.current = finalClub;
         playersRef.current = finalPlayers;
+        matchesRef.current = finalMatches;
         setClubProfile(finalClub);
         setPlayers(finalPlayers);
         setMatches(finalMatches);
@@ -944,7 +1095,11 @@ export default function App() {
       isPollingInFlight = true;
       try {
         const since = lastServerUpdatedRef.current || undefined;
-        const { status, data } = await fetchRoomState(roomId, null, since);
+        const { status, data } = await fetchRoomState(roomId, null, since, {
+          delta: true,
+          logoHash: serverLogoHashRef.current,
+          playersHash: serverPlayersHashRef.current,
+        });
         if (!cancelled && status === 200 && data) {
           applyServerRoomState(data, true);
         }
@@ -1016,15 +1171,16 @@ export default function App() {
     const rawNext = typeof updatedOrUpdater === 'function' ? updatedOrUpdater(current) : updatedOrUpdater;
     const nextMatch: Match = {
       ...rawNext,
-      updatedAt: Date.now(),
+      updatedAt: Math.max(Date.now(), (current.updatedAt || 0) + 1),
     };
     activeMatchRef.current = nextMatch;
     setActiveMatch(nextMatch);
 
-    const updatedMatchesList = matches.some((m) => m.id === nextMatch.id)
-      ? matches.map((m) => (m.id === nextMatch.id ? nextMatch : m))
-      : [nextMatch, ...matches];
+    const updatedMatchesList = matchesRef.current.some((m) => m.id === nextMatch.id)
+      ? matchesRef.current.map((m) => (m.id === nextMatch.id ? nextMatch : m))
+      : [nextMatch, ...matchesRef.current];
 
+    matchesRef.current = updatedMatchesList;
     setMatches(updatedMatchesList);
     lastLocalWriteAtRef.current = Date.now();
     await saveMatch(nextMatch);
@@ -1039,30 +1195,59 @@ export default function App() {
       }
     }
 
-    const isScoreOrEventChange =
+    const lineupChanged =
+      (current.onCourtPlayerIds || []).join(',') !== (nextMatch.onCourtPlayerIds || []).join(',');
+    const isClockTickOnly =
+      current.isClockRunning &&
+      nextMatch.isClockRunning &&
+      current.currentQuarter === nextMatch.currentQuarter &&
+      current.ourScore === nextMatch.ourScore &&
+      current.opponentScore === nextMatch.opponentScore &&
+      current.events.length === nextMatch.events.length &&
+      !lineupChanged &&
+      Math.abs((current.clockSeconds || 0) - (nextMatch.clockSeconds || 0)) <= 1;
+
+    const activeId = nextMatch.status === 'live' ? nextMatch.id : null;
+
+    if (isClockTickOnly) {
+      // Spectators tick display clock locally; sync only a periodic 20s checkpoint
+      if (Date.now() - lastClockCheckpointAtRef.current >= 20000) {
+        lastClockCheckpointAtRef.current = Date.now();
+        pushRoomStateImmediate(roomId, coachToken, {
+          matches: [nextMatch],
+          activeMatchId: activeId,
+          compactResponse: true,
+        });
+      }
+      return;
+    }
+
+    const isMajorChange =
       current.events.length !== nextMatch.events.length ||
       current.ourScore !== nextMatch.ourScore ||
       current.opponentScore !== nextMatch.opponentScore ||
       current.currentQuarter !== nextMatch.currentQuarter ||
-      current.isClockRunning !== nextMatch.isClockRunning;
+      current.isClockRunning !== nextMatch.isClockRunning ||
+      lineupChanged;
 
-    if (isScoreOrEventChange) {
+    lastClockCheckpointAtRef.current = Date.now();
+
+    if (isMajorChange) {
       pushRoomStateImmediate(roomId, coachToken, {
-        matches: updatedMatchesList,
-        players,
-        activeMatchId: nextMatch.status === 'live' ? nextMatch.id : null,
-        clubProfile,
+        matches: [nextMatch],
+        activeMatchId: activeId,
+        compactResponse: true,
       });
     } else {
       pushRoomStateDebounced(
         roomId,
         coachToken,
         {
-          matches: updatedMatchesList,
-          players,
-          activeMatchId: nextMatch.status === 'live' ? nextMatch.id : null,
+          matches: [nextMatch],
+          activeMatchId: activeId,
+          compactResponse: true,
         },
-        500
+        750
       );
     }
   };
@@ -1084,23 +1269,23 @@ export default function App() {
       ...targetMatch,
       status: 'finished',
       isClockRunning: false,
-      updatedAt: Date.now(),
+      updatedAt: Math.max(Date.now(), (targetMatch.updatedAt || 0) + 1),
     };
     activeMatchRef.current = undefined;
     setActiveMatch(undefined);
     setIsFinishModalOpen(false);
     lastLocalWriteAtRef.current = Date.now();
     await saveMatch(finished);
-    const updatedMatches = matches.some((m) => m.id === finished.id)
-      ? matches.map((m) => (m.id === finished.id ? finished : m))
-      : [finished, ...matches];
+    const updatedMatches = matchesRef.current.some((m) => m.id === finished.id)
+      ? matchesRef.current.map((m) => (m.id === finished.id ? finished : m))
+      : [finished, ...matchesRef.current];
+    matchesRef.current = updatedMatches;
     setMatches(updatedMatches);
     await pushRoomStateImmediate(roomId, coachToken, {
-      matches: updatedMatches,
-      players,
+      matches: [finished],
       activeMatchId: null,
-      clubProfile,
       deletedMatchIds: getLocalDeletedMatchIds(roomId),
+      compactResponse: true,
     });
     navigateToTab('history');
   };
@@ -1114,13 +1299,13 @@ export default function App() {
     await saveMatch(newMatch);
     setActiveMatch(newMatch);
     activeMatchRef.current = newMatch;
-    const updatedMatches = [newMatch, ...matches];
+    const updatedMatches = [newMatch, ...matchesRef.current];
+    matchesRef.current = updatedMatches;
     setMatches(updatedMatches);
     pushRoomStateImmediate(roomId, coachToken, {
-      matches: updatedMatches,
-      players,
+      matches: [newMatch],
       activeMatchId: newMatch.id,
-      clubProfile,
+      compactResponse: true,
     });
     navigateToTab('live');
   };
@@ -1133,19 +1318,19 @@ export default function App() {
     const liveVersion: Match = {
       ...matchToResume,
       status: 'live',
-      updatedAt: Date.now(),
+      updatedAt: Math.max(Date.now(), (matchToResume.updatedAt || 0) + 1),
     };
     lastLocalWriteAtRef.current = Date.now();
     saveMatch(liveVersion);
     setActiveMatch(liveVersion);
     activeMatchRef.current = liveVersion;
-    const updatedMatches = matches.map((m) => (m.id === liveVersion.id ? liveVersion : m));
+    const updatedMatches = matchesRef.current.map((m) => (m.id === liveVersion.id ? liveVersion : m));
+    matchesRef.current = updatedMatches;
     setMatches(updatedMatches);
     pushRoomStateImmediate(roomId, coachToken, {
-      matches: updatedMatches,
-      players,
+      matches: [liveVersion],
       activeMatchId: liveVersion.id,
-      clubProfile,
+      compactResponse: true,
     });
     navigateToTab('live');
   };
@@ -1156,7 +1341,8 @@ export default function App() {
     const updatedDeletedIds = addLocalDeletedMatchIds([id], roomId);
     lastLocalWriteAtRef.current = Date.now();
     await deleteMatch(id);
-    const updatedMatches = matches.filter((m) => m.id !== id);
+    const updatedMatches = matchesRef.current.filter((m) => m.id !== id);
+    matchesRef.current = updatedMatches;
     setMatches(updatedMatches);
     const isDeletingActive = activeMatch?.id === id || activeMatchRef.current?.id === id;
     if (isDeletingActive) {
@@ -1165,12 +1351,10 @@ export default function App() {
     }
     const nextActiveId = isDeletingActive ? null : activeMatch?.id || null;
     await pushRoomStateImmediate(roomId, coachToken, {
-      matches: updatedMatches,
-      players,
       activeMatchId: nextActiveId,
       deletedMatchId: id,
       deletedMatchIds: updatedDeletedIds,
-      clubProfile,
+      compactResponse: true,
     });
   };
 
@@ -1186,6 +1370,7 @@ export default function App() {
     syncFingerprintsRef.current.matches = `${updatedMatches.length}:${updatedMatches
       .map((m) => `${m.id}-${m.updatedAt || 0}-${m.ourScore}-${m.opponentScore}-${m.status}-${m.events?.length || 0}`)
       .join(',')}`;
+    matchesRef.current = updatedMatches;
     setMatches(updatedMatches);
     setPlayers(updatedPlayers);
     if (updatedClub) {
@@ -1204,18 +1389,19 @@ export default function App() {
   // Rebuild/relink match player links & playing time from saved matches
   const handleRebuildSeasonStats = async (targetSeason: string) => {
     const res = rebuildMatchPlayerLinksAndStats(
-      matches,
+      matchesRef.current,
       playersRef.current,
       targetSeason,
       clubProfileRef.current?.season
     );
 
     if (res.repairedMatchesCount > 0) {
-      const changedMatches = res.updatedMatches.filter((m, idx) => m !== matches[idx]);
+      const changedMatches = res.updatedMatches.filter((m, idx) => m !== matchesRef.current[idx]);
       lastLocalWriteAtRef.current = Date.now();
       if (changedMatches.length > 0) {
         await saveMatchesBulk(changedMatches);
       }
+      matchesRef.current = res.updatedMatches;
       setMatches(res.updatedMatches);
       syncFingerprintsRef.current.matches = `${res.updatedMatches.length}:${res.updatedMatches
         .map(
@@ -1234,12 +1420,11 @@ export default function App() {
         syncFingerprintsRef.current.activeMatch = buildActiveMatchFingerprint(updatedActive);
       }
 
-      if (!isReadOnlyViewer && roomId && coachToken) {
+      if (!isReadOnlyViewer && roomId && coachToken && changedMatches.length > 0) {
         await pushRoomStateImmediate(roomId, coachToken, {
-          matches: res.updatedMatches,
-          players: playersRef.current,
+          matches: changedMatches,
           activeMatchId: updatedActive?.id || null,
-          clubProfile: clubProfileRef.current,
+          compactResponse: true,
         });
       }
     }
@@ -1337,10 +1522,8 @@ export default function App() {
 
     if (!isReadOnlyViewer && roomId && coachToken) {
       pushRoomStateImmediate(roomId, coachToken, {
-        matches,
         players: nextPlayers,
-        activeMatchId: activeMatch?.id || null,
-        clubProfile,
+        compactResponse: true,
       });
     }
   };
@@ -1423,10 +1606,8 @@ export default function App() {
 
     if (!isReadOnlyViewer && roomId && coachToken) {
       pushRoomStateImmediate(roomId, coachToken, {
-        matches,
         players: nextPlayers,
-        activeMatchId: activeMatch?.id || null,
-        clubProfile,
+        compactResponse: true,
       });
     }
   };
@@ -1471,10 +1652,8 @@ export default function App() {
 
     if (roomId && coachToken) {
       pushRoomStateImmediate(roomId, coachToken, {
-        matches,
         players: nextPlayers,
-        activeMatchId: activeMatch?.id || null,
-        clubProfile,
+        compactResponse: true,
       });
     }
   };
@@ -1496,6 +1675,7 @@ export default function App() {
       lastLocalWriteAtRef.current = Date.now();
       await pushRoomStateImmediate(roomId, coachToken, {
         newCoachPin: newSettings.coachPin!.trim(),
+        compactResponse: true,
       });
     }
   };
@@ -1508,10 +1688,8 @@ export default function App() {
     setClubProfile(newProfile);
     await saveClubProfile(newProfile);
     pushRoomStateImmediate(roomId, coachToken, {
-      matches,
-      players,
-      activeMatchId: activeMatch?.id || null,
       clubProfile: newProfile,
+      compactResponse: true,
     });
     saveRecentRoom({
       roomId,
@@ -1534,10 +1712,9 @@ export default function App() {
     setClubProfile(result.club);
     setPlayers(result.players);
     pushRoomStateImmediate(roomId, coachToken, {
-      matches,
       players: result.players,
-      activeMatchId: activeMatch?.id || null,
       clubProfile: result.club,
+      compactResponse: true,
     });
   };
 
@@ -1549,10 +1726,8 @@ export default function App() {
     playersRef.current = updated;
     setPlayers(updated);
     pushRoomStateImmediate(roomId, coachToken, {
-      matches,
       players: updated,
-      activeMatchId: activeMatch?.id || null,
-      clubProfile,
+      compactResponse: true,
     });
   };
 

@@ -9,11 +9,17 @@ import {
 export interface ServerSyncData {
   roomId?: string;
   matches: Match[];
-  players: Player[];
+  isDeltaMatches?: boolean;
+  allMatchIds?: string[];
+  players?: Player[];
+  playersUnchanged?: boolean;
   activeMatchId: string | null;
   deletedMatchIds?: string[];
   coachPin?: string;
   clubProfile?: ClubProfile;
+  logoUnchanged?: boolean;
+  logoHash?: string;
+  playersHash?: string;
   isCoachAuthenticated?: boolean;
   lastUpdated: number;
 }
@@ -327,17 +333,25 @@ export async function authenticateRoomCoach(
 export async function fetchRoomState(
   roomId: string,
   coachToken?: string | null,
-  since?: number
+  since?: number,
+  options?: { delta?: boolean; logoHash?: string; playersHash?: string }
 ): Promise<{ status: number; data: ServerSyncData | null }> {
   try {
     const headers: Record<string, string> = {};
     if (coachToken) {
       headers['x-coach-token'] = coachToken;
     }
-    const query =
-      typeof since === 'number' && Number.isFinite(since) && since > 0 && !coachToken
-        ? `?since=${Math.floor(since)}`
-        : '';
+    const params = new URLSearchParams();
+    if (typeof since === 'number' && Number.isFinite(since) && since > 0 && !coachToken) {
+      params.set('since', String(Math.floor(since)));
+      if (options?.delta) {
+        params.set('delta', '1');
+        if (options.logoHash) params.set('logoHash', options.logoHash);
+        if (options.playersHash) params.set('playersHash', options.playersHash);
+      }
+    }
+    const queryStr = params.toString();
+    const query = queryStr ? `?${queryStr}` : '';
     const res = await fetch(`/api/rooms/${encodeURIComponent(roomId)}/state${query}`, {
       cache: 'no-store',
       headers,
@@ -367,6 +381,7 @@ export async function pushRoomStateImmediate(
     deletedMatchIds?: string[];
     clubProfile?: ClubProfile;
     newCoachPin?: string;
+    compactResponse?: boolean;
   }
 ): Promise<ServerSyncResponse> {
   if (pushTimeout) {
@@ -430,6 +445,7 @@ export function pushRoomStateDebounced(
     players?: Player[];
     activeMatchId?: string | null;
     clubProfile?: ClubProfile;
+    compactResponse?: boolean;
   },
   delayMs = 450
 ): void {

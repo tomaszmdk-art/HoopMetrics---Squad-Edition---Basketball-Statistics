@@ -99,7 +99,45 @@ export const ClubProfileModal: React.FC<ClubProfileModalProps> = ({
     const reader = new FileReader();
     reader.onload = (event) => {
       const base64 = event.target?.result as string;
-      setProfile((prev) => ({ ...prev, badgeLogoUrl: base64 }));
+      if (!base64 || file.type === 'image/svg+xml' || base64.length <= 12000) {
+        setProfile((prev) => ({ ...prev, badgeLogoUrl: base64 }));
+        return;
+      }
+
+      const img = new Image();
+      img.onload = () => {
+        try {
+          const maxDim = 160;
+          const scale = Math.min(1, maxDim / Math.max(img.width || 1, img.height || 1));
+          const targetW = Math.max(1, Math.round((img.width || maxDim) * scale));
+          const targetH = Math.max(1, Math.round((img.height || maxDim) * scale));
+          const canvas = document.createElement('canvas');
+          canvas.width = targetW;
+          canvas.height = targetH;
+          const ctx = canvas.getContext('2d');
+          if (!ctx) {
+            setProfile((prev) => ({ ...prev, badgeLogoUrl: base64 }));
+            return;
+          }
+          ctx.clearRect(0, 0, targetW, targetH);
+          ctx.drawImage(img, 0, 0, targetW, targetH);
+          const webpUrl = canvas.toDataURL('image/webp', 0.85);
+          const compressed =
+            webpUrl.startsWith('data:image/webp') && webpUrl.length < base64.length
+              ? webpUrl
+              : canvas.toDataURL('image/png');
+          setProfile((prev) => ({
+            ...prev,
+            badgeLogoUrl: compressed.length < base64.length ? compressed : base64,
+          }));
+        } catch {
+          setProfile((prev) => ({ ...prev, badgeLogoUrl: base64 }));
+        }
+      };
+      img.onerror = () => {
+        setProfile((prev) => ({ ...prev, badgeLogoUrl: base64 }));
+      };
+      img.src = base64;
     };
     reader.readAsDataURL(file);
   };
